@@ -16,6 +16,40 @@ use std::path::Path;
 #[path = "common/mod.rs"]
 mod common;
 
+fn assert_binary_files_equal(
+    original_path: impl AsRef<std::path::Path>,
+    new_path: impl AsRef<std::path::Path>,
+) {
+    let original_bytes = fs::read(original_path.as_ref()).expect("Failed to read original bytes");
+    let new_bytes = fs::read(new_path.as_ref()).expect("Failed to read new bytes");
+
+    if original_bytes == new_bytes {
+        return;
+    }
+
+    let min_len = original_bytes.len().min(new_bytes.len());
+    let mut diff_count = original_bytes.len().abs_diff(new_bytes.len());
+    let mut first_diff = None;
+    for i in 0..min_len {
+        if original_bytes[i] != new_bytes[i] {
+            diff_count += 1;
+            first_diff.get_or_insert((i, original_bytes[i], new_bytes[i]));
+        }
+    }
+
+    if let Some((offset, original, new)) = first_diff {
+        panic!(
+            "files differ by {diff_count} bytes; first diff at 0x{offset:08X}: 0x{original:02X} != 0x{new:02X}"
+        );
+    }
+
+    panic!(
+        "files differ in length: original={} new={}",
+        original_bytes.len(),
+        new_bytes.len()
+    );
+}
+
 /// Test struct matching the Character struct fields used for CSV parsing
 #[derive(Debug, Deserialize)]
 struct TestCharacter {
@@ -561,7 +595,6 @@ fn roundtrip_725_lab() {
 
 /// Full round-trip test for Black Dragon LGO Part 0
 #[test]
-#[ignore = "fails in current environment when importing glTF"]
 fn roundtrip_725_lgo_part0() {
     println!("\n🔄 Round-trip test for Black Dragon LGO Part 0 (0725000000.lgo)");
 
@@ -734,7 +767,6 @@ fn roundtrip_725_lgo_part0() {
 /// Test multi-part import: glTF with 2 meshes should create 2 LGO files
 /// This is the key test for verifying the Black Dragon import bug fix
 #[test]
-#[ignore = "fails in current environment when importing glTF"]
 fn test_multipart_import_creates_two_lgo_files() {
     use pko_tools_lib::character::mesh::CharacterMeshInfo;
 
@@ -805,14 +837,14 @@ fn test_multipart_import_creates_two_lgo_files() {
         primitives: vec![primitive0],
         weights: None,
         extensions: None,
-        extras: None,
+        extras: original_lgo_part0.pko_metadata_extras(),
     };
     let mesh1 = gltf::json::Mesh {
         name: Some("0725000001".to_string()),
         primitives: vec![primitive1],
         weights: None,
         extensions: None,
-        extras: None,
+        extras: original_lgo_part1.pko_metadata_extras(),
     };
 
     // Export skeleton with 2 mesh nodes
@@ -822,8 +854,8 @@ fn test_multipart_import_creates_two_lgo_files() {
     fields_to_aggregate.nodes.extend(nodes);
 
     // Add helpers and animations
-    let helper_nodes_0 = original_lgo_part0.get_gltf_helper_nodes();
-    let helper_nodes_1 = original_lgo_part1.get_gltf_helper_nodes();
+    let helper_nodes_0 = original_lgo_part0.get_gltf_helper_nodes_for_mesh(0, None);
+    let helper_nodes_1 = original_lgo_part1.get_gltf_helper_nodes_for_mesh(1, None);
     fields_to_aggregate.nodes.extend(helper_nodes_0.clone());
     fields_to_aggregate.nodes.extend(helper_nodes_1.clone());
     original_lab.to_gltf_animations_and_sampler(&mut fields_to_aggregate, None);
@@ -975,10 +1007,18 @@ fn test_multipart_import_creates_two_lgo_files() {
     );
 
     // Step 5: Write files to temp dir and verify they can be read back
-    println!("\n💾 Step 5: Writing and re-reading LGO files...");
+    println!("\n💾 Step 5: Writing and re-reading LAB/LGO files...");
 
     let temp_dir = std::env::temp_dir().join("pko_multipart_import_test");
     fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
+
+    let new_lab_path = temp_dir.join("0725.lab");
+    let lab_file = fs::File::create(&new_lab_path).expect("Failed to create LAB file");
+    let mut writer = BufWriter::new(lab_file);
+    new_lab
+        .write_options(&mut writer, binrw::Endian::Little, ())
+        .expect("Failed to write LAB");
+    drop(writer);
 
     // Write part 0
     let part0_path = temp_dir.join("0725000000.lgo");
@@ -999,6 +1039,7 @@ fn test_multipart_import_creates_two_lgo_files() {
     drop(writer);
 
     println!("  ✓ Written to: {}", temp_dir.display());
+    println!("    - 0725.lab");
     println!("    - 0725000000.lgo");
     println!("    - 0725000001.lgo");
 
@@ -1021,6 +1062,10 @@ fn test_multipart_import_creates_two_lgo_files() {
         "Re-read part 1 vertex count mismatch"
     );
     println!("  ✓ Both files can be parsed correctly");
+    assert_binary_files_equal(&lab_path, &new_lab_path);
+    assert_binary_files_equal(&lgo_part0_path, &part0_path);
+    assert_binary_files_equal(&lgo_part1_path, &part1_path);
+    println!("  ✓ LAB and both LGO parts are byte-for-byte identical");
 
     // Cleanup
     fs::remove_dir_all(&temp_dir).ok();
@@ -1233,7 +1278,6 @@ fn test_ui_export_path_black_dragon() {
 /// Test that bounding spheres are preserved during LGO → glTF → LGO round-trip
 /// This verifies the mesh_index-based helper data association works correctly
 #[test]
-#[ignore = "fails in current environment when importing glTF"]
 fn test_bounding_sphere_roundtrip() {
     println!("\n🔵 Testing bounding sphere round-trip preservation");
 

@@ -4297,6 +4297,7 @@ dependencies = [
  "insta",
  "kaitai",
  "ptree",
+ "reqwest 0.12.12",
  "rusqlite",
  "sentry",
  "serde",

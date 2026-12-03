@@ -17,6 +17,7 @@
     "test:effect-source-parity": "node scripts/effect-source-parity-gate.mjs",
     "test:effect-parity-local": "node scripts/effect-parity-local-gate.mjs",
     "test:effect-parity-full": "node scripts/effect-parity-full-gate.mjs",
+    "verify:character-runtime": "node scripts/verify-character-runtime.mjs",
     "capture:effect-tools": "node scripts/effect-tools-capture.mjs",
     "capture:effect-source": "node scripts/effect-source-capture-runner.mjs",
     "bundle:effect-textures": "cd src-tauri && cargo run --example effect_texture_bundle --",

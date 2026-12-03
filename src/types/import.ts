@@ -43,6 +43,11 @@ export type MeshAnalysisReport = {
   has_skinning: boolean;
   bounding_sphere_count: number;
   dummy_count: number;
+  pko_metadata_detected: boolean;
+  coordinate_space_hint: "standard_gltf" | "pko_native" | "standard_y_up" | string;
+  pko_model_part_count: number;
+  pko_suggested_model_id?: number | null;
+  pko_lab_source_preserved: boolean;
   warnings: string[];
 };
 
@@ -81,10 +86,13 @@ export type ScaleAnalysis = {
 };
 
 export type ImportResult = {
+  lab_file?: string;
   lgo_file: string;
+  lgo_files?: string[];
   texture_files: string[];
   import_dir: string;
   character_id?: number;
+  mesh_count?: number;
 };
 
 // Retarget types

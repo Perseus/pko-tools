@@ -5,6 +5,7 @@ pub mod lit;
 pub mod lmo_loader;
 pub mod lmo_types;
 pub mod map_loader;
+pub mod unity;
 pub mod map_writer;
 pub mod mapinfo;
 pub mod obj_loader;

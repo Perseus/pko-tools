@@ -355,7 +355,6 @@ fn convert_mtl_0000(info: &OptRc<PkoLmo_MtlTexInfo0000>) -> Result<CharMaterialT
     // Textures
     let tex_seq = extract_tex_info_0000(&info.tex_seq().clone());
 
-    // Post-process
     post_process_material(opacity, transp_type, material, rs_set, tex_seq)
 }
 
@@ -392,7 +391,13 @@ fn convert_mtl_current(info: &OptRc<PkoLmo_MtlTexInfoCurrent>) -> Result<CharMat
     // Textures
     let tex_seq = extract_tex_info_current(&info.tex_seq().clone());
 
-    post_process_material(opacity, transp_type, material, rs_set, tex_seq)
+    Ok(CharMaterialTextureInfo {
+        opacity,
+        transp_type,
+        material,
+        rs_set,
+        tex_seq,
+    })
 }
 
 /// Applies the post-processing from texture.rs:848-889.

@@ -71,6 +71,12 @@ export function PreviewStep() {
 
   return (
     <div className="space-y-4">
+      {state.validationReport && state.validationReport.error_count > 0 && (
+        <p className="rounded border border-red-400/30 bg-red-950/30 px-3 py-2 text-xs text-red-200">
+          Resolve validation errors before importing this model.
+        </p>
+      )}
+
       <div>
         <h3 className="text-sm font-medium mb-2">Mesh Statistics</h3>
         <MeshAnalysisPanel report={state.meshAnalysis} />

@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::text_encoding::decode_gbk_cstr;
 
 const POSEINFO_HEADER_SIZE: usize = 4;
-const POSEINFO_RECORD_SIZE: usize = 120;
+const POSEINFO_MIN_RECORD_SIZE: usize = 120;
 const POSEINFO_NAME_OFFSET: usize = 8;
 const POSEINFO_NAME_SIZE: usize = 64;
 const POSEINFO_WEAPON_VARIANTS_OFFSET: usize = 108;
@@ -70,10 +70,19 @@ pub fn load_poseinfo_from_bytes(data: &[u8]) -> Result<PoseTable> {
         });
     }
 
-    let payload = &data[POSEINFO_HEADER_SIZE..];
-    let mut entries = Vec::with_capacity(payload.len() / POSEINFO_RECORD_SIZE);
+    let record_size = u32::from_le_bytes(data[0..4].try_into().expect("header size checked"))
+        .try_into()
+        .unwrap_or(0usize);
+    let record_size = if record_size >= POSEINFO_MIN_RECORD_SIZE {
+        record_size
+    } else {
+        POSEINFO_MIN_RECORD_SIZE
+    };
 
-    for record in payload.chunks_exact(POSEINFO_RECORD_SIZE) {
+    let payload = &data[POSEINFO_HEADER_SIZE..];
+    let mut entries = Vec::with_capacity(payload.len() / record_size);
+
+    for record in payload.chunks_exact(record_size) {
         let pose_id = read_u32(record, 4).unwrap_or(0);
         if pose_id == 0 || pose_id > u16::MAX as u32 {
             continue;
@@ -185,10 +194,11 @@ mod tests {
 
     #[test]
     fn parse_poseinfo_reads_all_records_and_decodes_gbk_names() {
-        let mut data = vec![0u8; POSEINFO_HEADER_SIZE + POSEINFO_RECORD_SIZE * 2];
-        data[0..4].copy_from_slice(&120u32.to_le_bytes());
+        let mut data = vec![0u8; POSEINFO_HEADER_SIZE + POSEINFO_MIN_RECORD_SIZE * 2];
+        data[0..4].copy_from_slice(&(POSEINFO_MIN_RECORD_SIZE as u32).to_le_bytes());
 
-        let first = &mut data[POSEINFO_HEADER_SIZE..POSEINFO_HEADER_SIZE + POSEINFO_RECORD_SIZE];
+        let first =
+            &mut data[POSEINFO_HEADER_SIZE..POSEINFO_HEADER_SIZE + POSEINFO_MIN_RECORD_SIZE];
         first[0..4].copy_from_slice(&1u32.to_le_bytes());
         first[4..8].copy_from_slice(&1u32.to_le_bytes());
         first[POSEINFO_NAME_OFFSET..POSEINFO_NAME_OFFSET + 4]
@@ -196,8 +206,8 @@ mod tests {
         first[POSEINFO_WEAPON_VARIANTS_OFFSET..POSEINFO_WEAPON_VARIANTS_OFFSET + 2]
             .copy_from_slice(&1i16.to_le_bytes());
 
-        let second_start = POSEINFO_HEADER_SIZE + POSEINFO_RECORD_SIZE;
-        let second = &mut data[second_start..second_start + POSEINFO_RECORD_SIZE];
+        let second_start = POSEINFO_HEADER_SIZE + POSEINFO_MIN_RECORD_SIZE;
+        let second = &mut data[second_start..second_start + POSEINFO_MIN_RECORD_SIZE];
         second[0..4].copy_from_slice(&2u32.to_le_bytes());
         second[4..8].copy_from_slice(&2u32.to_le_bytes());
         second[POSEINFO_NAME_OFFSET..POSEINFO_NAME_OFFSET + 6].copy_from_slice(b"Attack");

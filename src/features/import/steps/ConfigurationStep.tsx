@@ -10,7 +10,12 @@ import {
 import { currentProjectAtom } from "@/store/project";
 import { useEffect, useRef, useState } from "react";
 import { checkModelIdAvailable, getNextAvailableModelId } from "@/commands/import";
-import { Loader2, Check, X } from "lucide-react";
+import { Loader2, Check, TriangleAlert, X } from "lucide-react";
+import {
+  MAX_IMPORT_MODEL_ID,
+  minimumModelIdForImport,
+  parseImportModelId,
+} from "../modelId";
 
 export function ConfigurationStep() {
   const state = useAtomValue(importWizardStateAtom);
@@ -22,17 +27,34 @@ export function ConfigurationStep() {
   const [idAvailable, setIdAvailable] = useState<boolean | null>(null);
   const [checking, setChecking] = useState(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout>>();
+  const minModelId = minimumModelIdForImport(state.importType);
+  const existingCharacterId = state.importType === "character" && idAvailable === false;
+  const suggestedPkoModelId =
+    state.importType === "character"
+      ? state.meshAnalysis?.pko_suggested_model_id
+      : null;
+  const usingPkoSuggestedId =
+    typeof suggestedPkoModelId === "number" &&
+    state.modelId === suggestedPkoModelId.toString();
+  const showScaleControl = state.importType === "item";
 
-  // Suggest next available model ID on mount
+  // Prefer the source PKO model ID when importing an exported PKO character.
   useEffect(() => {
-    if (currentProject?.id && state.modelId === "") {
+    if (state.modelId !== "") return;
+
+    if (typeof suggestedPkoModelId === "number") {
+      setModelId(suggestedPkoModelId.toString());
+      return;
+    }
+
+    if (currentProject?.id) {
       getNextAvailableModelId(currentProject.id)
         .then((nextId) => {
           setModelId(nextId.toString());
         })
         .catch(() => {});
     }
-  }, [currentProject?.id]);
+  }, [currentProject?.id, setModelId, state.modelId, suggestedPkoModelId]);
 
   // Debounced availability check
   useEffect(() => {
@@ -41,8 +63,8 @@ export function ConfigurationStep() {
       return;
     }
 
-    const modelIdNum = parseInt(state.modelId);
-    if (isNaN(modelIdNum) || modelIdNum < 1) {
+    const modelIdNum = parseImportModelId(state.modelId, state.importType);
+    if (modelIdNum === null) {
       setIdAvailable(null);
       return;
     }
@@ -63,7 +85,7 @@ export function ConfigurationStep() {
     }, 500);
 
     return () => clearTimeout(debounceRef.current);
-  }, [state.modelId, currentProject?.id]);
+  }, [state.modelId, state.importType, currentProject?.id]);
 
   return (
     <div className="space-y-4">
@@ -72,11 +94,11 @@ export function ConfigurationStep() {
         <div className="flex items-center gap-2 mt-1">
           <Input
             type="number"
-            min={1}
-            max={9999}
+            min={minModelId}
+            max={MAX_IMPORT_MODEL_ID}
             value={state.modelId}
             onChange={(e) => setModelId(e.target.value)}
-            placeholder="e.g. 800"
+            placeholder={state.importType === "character" ? "e.g. 0-3 or 800" : "e.g. 800"}
             className="w-32"
           />
           {checking && <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />}
@@ -85,14 +107,23 @@ export function ConfigurationStep() {
               <Check className="h-3 w-3" /> Available
             </span>
           )}
-          {!checking && idAvailable === false && (
+          {!checking && existingCharacterId && (
+            <span className="flex items-center gap-1 text-amber-400 text-xs">
+              <TriangleAlert className="h-3 w-3" /> Existing ID
+            </span>
+          )}
+          {!checking && idAvailable === false && !existingCharacterId && (
             <span className="flex items-center gap-1 text-red-400 text-xs">
               <X className="h-3 w-3" /> Already in use
             </span>
           )}
         </div>
         <p className="text-xs text-muted-foreground mt-1">
-          Framework Number used in CharacterInfo.txt
+          {existingCharacterId
+            ? "Existing character IDs update staged LAB, LGO, and texture files; registration is only for new IDs."
+            : usingPkoSuggestedId
+              ? "PKO metadata suggested this model ID from the source part names."
+            : `Framework Number used in CharacterInfo.txt${state.importType === "character" ? "; main-character replacements use 0-3" : ""}`}
         </p>
       </div>
 
@@ -111,22 +142,24 @@ export function ConfigurationStep() {
         </div>
       )}
 
-      <div>
-        <Label className="text-sm font-medium">Scale Factor</Label>
-        <div className="flex items-center gap-3 mt-1">
-          <Input
-            type="number"
-            step={0.01}
-            min={0.001}
-            value={state.scaleFactor}
-            onChange={(e) => setScale(parseFloat(e.target.value) || 1.0)}
-            className="w-28"
-          />
-          <span className="text-xs text-muted-foreground">
-            PKO height ~2.0 units
-          </span>
+      {showScaleControl && (
+        <div>
+          <Label className="text-sm font-medium">Scale Factor</Label>
+          <div className="flex items-center gap-3 mt-1">
+            <Input
+              type="number"
+              step={0.01}
+              min={0.001}
+              value={state.scaleFactor}
+              onChange={(e) => setScale(parseFloat(e.target.value) || 1.0)}
+              className="w-28"
+            />
+            <span className="text-xs text-muted-foreground">
+              PKO height ~2.0 units
+            </span>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

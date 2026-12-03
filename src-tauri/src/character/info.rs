@@ -9,6 +9,25 @@ use crate::text_encoding;
 
 use super::Character;
 
+fn byte_field(record: &csv::ByteRecord, index: usize) -> String {
+    match record.get(index) {
+        Some(bytes) => text_encoding::decode_gbk_cstr(bytes),
+        None => String::new(),
+    }
+}
+
+fn parse_u32_field(record: &csv::ByteRecord, index: usize) -> Option<u32> {
+    byte_field(record, index).trim().parse::<u32>().ok()
+}
+
+fn parse_u16_field_or_zero(record: &csv::ByteRecord, index: usize) -> u16 {
+    byte_field(record, index).trim().parse::<u16>().unwrap_or(0)
+}
+
+fn parse_u8_field_or_zero(record: &csv::ByteRecord, index: usize) -> u8 {
+    byte_field(record, index).trim().parse::<u8>().unwrap_or(0)
+}
+
 pub fn parse_character_info(path: PathBuf) -> anyhow::Result<Vec<Character>> {
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(b'\t')
@@ -19,10 +38,40 @@ pub fn parse_character_info(path: PathBuf) -> anyhow::Result<Vec<Character>> {
 
     let mut characters = vec![];
 
-    for result in reader.deserialize::<Character>() {
+    for result in reader.byte_records() {
         match result {
-            Ok(char) => {
-                characters.push(char);
+            Ok(record) => {
+                if record.iter().all(|field| field.is_empty()) {
+                    continue;
+                }
+
+                let Some(id) = parse_u32_field(&record, 0) else {
+                    continue;
+                };
+
+                characters.push(Character {
+                    id,
+                    name: byte_field(&record, 1),
+                    icon_name: byte_field(&record, 2),
+                    model_type: parse_u8_field_or_zero(&record, 3),
+                    ctrl_type: parse_u8_field_or_zero(&record, 4),
+                    model: parse_u16_field_or_zero(&record, 5),
+                    suit_id: parse_u16_field_or_zero(&record, 6),
+                    suit_num: parse_u16_field_or_zero(&record, 7),
+                    mesh_part_0: parse_u16_field_or_zero(&record, 8),
+                    mesh_part_1: parse_u16_field_or_zero(&record, 9),
+                    mesh_part_2: parse_u16_field_or_zero(&record, 10),
+                    mesh_part_3: parse_u16_field_or_zero(&record, 11),
+                    mesh_part_4: parse_u16_field_or_zero(&record, 12),
+                    mesh_part_5: parse_u16_field_or_zero(&record, 13),
+                    mesh_part_6: parse_u16_field_or_zero(&record, 14),
+                    mesh_part_7: parse_u16_field_or_zero(&record, 15),
+                    feff_id: byte_field(&record, 16),
+                    eeff_id: parse_u16_field_or_zero(&record, 17),
+                    effect_action_id: byte_field(&record, 18),
+                    shadow: parse_u16_field_or_zero(&record, 19),
+                    action_id: parse_u16_field_or_zero(&record, 20),
+                });
             }
             Err(e) => {
                 println!("Error parsing character info: {:?}", e);
@@ -353,6 +402,53 @@ mod tests {
 
     fn put_u32(record: &mut [u8], offset: usize, value: u32) {
         record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn parses_character_info_with_gbk_text_fields() {
+        let path = temp_file("characterinfo_gbk");
+        let mut fields = vec![
+            b"42".to_vec(),
+            vec![0xb2, 0xe2, 0xca, 0xd4],
+            b"icon".to_vec(),
+            b"1".to_vec(),
+            b"2".to_vec(),
+            b"88".to_vec(),
+            b"0".to_vec(),
+            b"1".to_vec(),
+            b"1".to_vec(),
+            b"0".to_vec(),
+            b"0".to_vec(),
+            b"0".to_vec(),
+            b"0".to_vec(),
+            b"0".to_vec(),
+            b"0".to_vec(),
+            b"0".to_vec(),
+            b"0,0".to_vec(),
+            b"0".to_vec(),
+            b"".to_vec(),
+            b"1".to_vec(),
+            b"88".to_vec(),
+        ];
+        let mut row = Vec::new();
+        for (index, field) in fields.iter_mut().enumerate() {
+            if index > 0 {
+                row.push(b'\t');
+            }
+            row.append(field);
+        }
+        row.push(b'\n');
+        fs::write(&path, row).unwrap();
+
+        let characters = parse_character_info(path.clone()).unwrap();
+
+        assert_eq!(characters.len(), 1);
+        assert_eq!(characters[0].id, 42);
+        assert_eq!(characters[0].name, "测试");
+        assert_eq!(characters[0].model, 88);
+        assert_eq!(characters[0].action_id, 88);
+
+        let _ = fs::remove_file(path);
     }
 
     #[test]

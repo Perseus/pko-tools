@@ -1,37 +1,52 @@
-# TOP/PKO Client Assets Tool
+# PKO Tools
 
-This tool is designed for converting game client assets into standard formats (such as glTF) and back again. It enables the import, editing, and export of various game assets, with an initial focus on character models.
+PKO Tools is the desktop workbench for original Tales of Pirates client assets. Open it when you need to inspect a source asset, convert one, or compare it with its Unity copy. For a gameplay or UI change that uses assets already in Unity, start in the Unity client project.
 
-> **Note:** The tool is currently in *alpha*. While exporting assets generally works well, the importing functionality is limited to basic character models (i.e., models with a single mesh file). Complex models (such as those with multiple mesh files or subsequences) may not import correctly at this time.
+> **Note:** The tool is currently in *alpha*. The character roundtrip path preserves PKO-specific metadata in glTF extras so exported assets can be imported back into `.lab`, `.lgo`, and texture files. Main multi-part player characters are covered by byte-identical and real-client runtime verification.
 
 ---
 
-## Features
+## Open the workbench
 
-- **Exporting to glTF:**  
-  Convert character models—including mesh, animations, and texture data—into a glTF file for use in 3D art tools like Blender.
+On the shared development PC, open the installed workbench from this repository:
 
-- **Importing from glTF:**  
-  Re-import modified glTF files to regenerate the required character assets for in-game rendering (i.e., `.lab` for animations, `.lgo` for meshes, and `.bmp` for textures).
+```powershell
+.\scripts\Open-PkoTools.ps1
+```
 
-- **In-Tool Preview:**  
+The launcher opens `F:\Projects\PKO-workbench\PKO Tools.exe` with the same project list as the development app. PKO Tools reads the `state` folder relative to its working directory. Opening the executable directly can show a different project list. Add `-Check` to print the executable, state directory and project database count without opening a window. Use `-Executable` for a different install location.
+
+To work on the tool itself, run `pnpm install` once in this repository, then `pnpm tauri dev`. This opens the desktop app with hot reload. The shorter `pnpm dev` command starts only the web frontend. Run `pnpm test:run` for frontend tests or `pnpm build` for a type check and production frontend build.
+
+For a quick edit, pass one test file to Vitest. For example, `pnpm exec vitest run src/features/map/__tests__/MapWorkbench.test.tsx` runs the map workbench controls in isolation. The full suite also starts headless browsers to render effect samples.
+
+On first launch, create a project and select the original client folder containing the game assets. A workbench project remembers that folder. The Characters browser also needs the decompiled `scripts/table/CharacterInfo.txt` in the selected client.
+
+| What you want to inspect | Where to go |
+| --- | --- |
+| Character models, animations and glTF roundtrips | Characters |
+| PKO visual effects | Effects |
+| Item assets | Items |
+| Equipment glow previews | Forge Glows |
+| Source maps and their Unity import | Maps |
+| Building models and glTF exports | Buildings |
+
+### Bring a source map into Unity
+
+Open the `pko-client` project in Unity and leave Play mode. In the workbench, select the source map under **Maps** and click **Import into Unity**. If the editor is compiling, wait for it to finish. If the workbench cannot locate the project, set `PKO_UNITY_PROJECT` to its folder and restart the workbench.
+
+After import, **Playtest** asks for a packaged Windows player. It logs in with the test character and checks that the packaged terrain, building placements and effect placements match the import. **View frame** shows the gameplay camera after map entry. This workflow updates client assets. Server-side placements require a separate publishing workflow.
+
+## Character tools
+
+- **Exporting to glTF**
+  Convert character models—including mesh parts, animations, and texture data—into a glTF file. Use the PKO-native export for exact roundtrips, or the Standard Y-up export for editing in Blender and other glTF tools.
+
+- **Importing from glTF**
+  Re-import modified glTF files to regenerate the required character assets for in-game rendering (i.e., `.lab` for animations, `.lgo` for meshes, and `.bmp` for textures). The import wizard stages files, supports multi-part characters, and can install or replace files in the selected client.
+
+- **In-tool preview**
   View a list of characters from your client’s `CharacterInfo.txt`, inspect models, and preview animations directly within the tool.
-
----
-
-## Setup
-
-1. **Client Folder:**  
-   Upon opening the application, you will be prompted to select your game client folder. The tool will scan this folder for asset files.
-
-2. **CharacterInfo.txt:**  
-   Ensure that you have a decompiled `CharacterInfo.txt` file located in the `scripts/table` folder of your client.  
-   > **Important:** The tool does not support parsing `.bin` files into `CharacterInfo.txt`.
-
-3. **User Interface:**  
-   Once the client folder and `CharacterInfo.txt` are provided, the tool will display its UI, which includes a searchable list of characters and their respective models and animations.
-
-![Client UI](https://i.gyazo.com/784870bb1ed90c5d9b1833c36c057cec.png "Client.png")
 
 ---
 
@@ -60,8 +75,10 @@ This tool is designed for converting game client assets into standard formats (s
 
 - In the character or building tools, click the **"Export to glTF"** button.
 - The tool will generate a `.glTF` file that contains the asset mesh, animation, and texture data supported by that tool.
-- The exported file is saved to the `exports/gltf` folder located next to the tool’s installation directory.
+- Character exports are saved to `pko-tools/exports/gltf` inside the selected game client folder.
 - Maps are edited and exported through their native PKO client/server formats rather than glTF.
+- **PKO native:** Best for exact `LGO/LAB -> glTF -> LGO/LAB` roundtrips.
+- **Standard Y-up:** Best for editor workflows. PKO coordinate and source-byte metadata is kept in glTF extras for import.
 - **Editing in Blender:**  
   When exporting from Blender, ensure the following settings are applied:
   1. **Animation:** Turn **"Sampling animations"** **OFF**.
@@ -72,39 +89,35 @@ This tool is designed for converting game client assets into standard formats (s
 
 - Click the **"Import from glTF"** button.
 - Select the modified `.glTF` or `.glb` file.
-- Provide a **model ID**. This ID should match the one referenced in your `CharacterInfo.txt` for the corresponding character.
-- Upon successful import, the regenerated assets (`.lgo`, `.lab`, and texture `.bmp`) will be saved in the `imports/character/` folder next to the application.
-- These assets can then be integrated back into your game client.
+- Review the mesh analysis and validation report. PKO-native exports show their detected part count and suggested source model ID.
+- Provide a **model ID**. For replacing the main player characters, use model IDs `0`, `1`, `2`, or `3`; these correspond to the client rows for Lance, Phyllis, Carsise, and Ami.
+- Upon successful import, regenerated assets are staged in `pko-tools/imports/character/` inside the selected client folder.
+- Use **Install in Client** or **Replace in Client** from the result step to copy the staged `.lab`, `.lgo`, and texture files into the client asset folders.
+- Use the client preflight result to confirm that `CharacterInfo.txt`, LAB, LGO, and referenced textures resolve through the same lookup path used by the PKO client.
+
+### Character runtime QA
+
+The backend test suite includes byte-identical preflight coverage for generated player-character roundtrips. For local real-client proof, run:
+
+```powershell
+pnpm verify:character-runtime
+```
+
+By default this uses `E:\gamedev\mp-client-source\Client\client`, generates roundtrip assets for Lance, Phyllis, Carsise, and Ami, verifies the generated LAB/LGO/texture files are byte-identical to the golden client files, overlays them into a temporary sandbox, launches the real `GameD.exe startgame editor` path for 20 seconds, and checks client logs for loader errors. The sandbox is written under `tmp\pko-client-runtime\`.
 
 ---
 
 ## Limitations
 
-- **Complex Models:**  
-  - Importing fails for models with multiple mesh files or multiple subsequences (i.e., different parts of the mesh having distinct texture mappings).
-  - Although exporting works for complex models, some alignment issues may occur (e.g., wing scaling issues in certain models like the Black Dragon).
+- **Model Coverage:**
+  - Main multi-part player characters are covered by byte-identical roundtrip tests and the runtime verifier above.
+  - Broader monster, apparel, and heavily edited external glTF coverage is still expanding.
 
 - **Clickable Areas:**  
   - The in-game clickable areas (bounding spheres) might be slightly off. These are configurable via bone properties (e.g., "Bounding Spheres") to adjust the radius.
 
 - **Coverage:**  
   - Not all monsters have been thoroughly tested. If you encounter issues with specific models, please submit a bug report with details.
-
----
-
-## Roadmap
-
-- **Enhanced Character Importing:**  
-  Extend support to import characters beyond TOP/PKO, addressing edge cases as they arise.
-
-- **Item and Apparel Support:**  
-  Introduce the ability to import/export items and apparels, including new weapon models.
-
-- **Building Assets:**  
-  Add support for building assets (i.e., `.lmo` files).
-
-- **Effect Files:**  
-  Investigate support for effect files (e.g., `.par`, `.eff`) to allow their export to standard formats.
 
 ---
 

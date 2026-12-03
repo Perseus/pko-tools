@@ -15,6 +15,7 @@ use super::character::{
 };
 use crate::kaitai_gen::pko_lab::*;
 use crate::math::{LwMatrix43, LwMatrix44, LwQuaternion, LwVector3};
+use crate::text_encoding;
 
 /// Load a `.lab` file from disk via the Kaitai parser.
 pub fn load_lab(path: impl AsRef<Path>) -> Result<LwBoneFile> {
@@ -43,10 +44,10 @@ pub fn load_lab_from_bytes(data: &[u8]) -> Result<LwBoneFile> {
     let parsed = PkoLab::read_into::<_, PkoLab>(&reader, None, None)
         .map_err(|e| anyhow::anyhow!("Kaitai LAB parse error: {:?}", e))?;
 
-    convert_lab(&parsed)
+    convert_lab(&parsed, Some(data.to_vec()))
 }
 
-fn convert_lab(parsed: &PkoLab) -> Result<LwBoneFile> {
+fn convert_lab(parsed: &PkoLab, source_bytes: Option<Vec<u8>>) -> Result<LwBoneFile> {
     let version = *parsed.version();
 
     // Header — extract values eagerly to avoid Ref lifetime issues.
@@ -72,11 +73,7 @@ fn convert_lab(parsed: &PkoLab) -> Result<LwBoneFile> {
             .iter()
             .map(|b| {
                 let name_bytes = b.name();
-                let end = name_bytes
-                    .iter()
-                    .position(|&byte| byte == 0)
-                    .unwrap_or(name_bytes.len());
-                let name = String::from_utf8_lossy(&name_bytes[..end]).to_string();
+                let name = text_encoding::decode_gbk_cstr(&name_bytes);
                 LwBoneBaseInfo {
                     name,
                     id: *b.id(),
@@ -131,6 +128,8 @@ fn convert_lab(parsed: &PkoLab) -> Result<LwBoneFile> {
         invmat_seq,
         dummy_seq,
         key_seq,
+        source_bytes,
+        prefer_source_bytes: false,
     })
 }
 

@@ -1,187 +1,74 @@
-// Test for byte-by-byte equality after round-trip conversion
-// This test identifies exactly which bytes differ and helps debug the issue
-
-use binrw::BinWrite;
-use pko_tools_lib::animation::character::LwBoneFile;
-use pko_tools_lib::animation::lab_loader::load_lab;
+use pko_tools_lib::character::Character;
 use std::fs;
-use std::io::BufWriter;
+use std::path::Path;
 
 #[path = "common/mod.rs"]
 mod common;
 
+fn imported_lgo_path<'a>(
+    import_result: &'a pko_tools_lib::character::ImportResult,
+    file_name: &str,
+) -> &'a Path {
+    import_result
+        .mesh_files
+        .iter()
+        .find(|path| path.file_name().and_then(|name| name.to_str()) == Some(file_name))
+        .unwrap_or_else(|| panic!("import result did not include {file_name}"))
+        .as_path()
+}
+
 #[test]
-#[ignore = "byte-level equality is unstable due to float drift"]
-fn test_byte_equality_after_roundtrip() {
-    println!("\n🔬 Byte-by-byte equality test for LAB round-trip");
+fn black_dragon_native_gltf_roundtrip_is_byte_identical() {
+    let project_dir = common::known_good_fixture_path("0725.lab")
+        .parent()
+        .and_then(|known_good_dir| known_good_dir.parent())
+        .expect("known_good fixture should have a parent project directory")
+        .to_path_buf();
+    let lab_path = common::known_good_fixture_path("0725.lab");
+    let lgo_files = ["0725000000.lgo", "0725000001.lgo"];
+    let lgo_paths: Vec<_> = lgo_files
+        .iter()
+        .map(|file_name| common::known_good_fixture_path(file_name))
+        .collect();
 
-    let test_dir =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/known_good");
+    let gltf_json = pko_tools_lib::character::build_character_gltf_json_from_files(
+        &lab_path,
+        &lgo_paths,
+        &project_dir,
+        None,
+    )
+    .expect("Failed to export Black Dragon to native PKO glTF");
 
-    // Load original LAB
-    let lab_path = test_dir.join("0725.lab");
-    let original_lab = load_lab(&lab_path).expect("Failed to parse original LAB");
+    let gltf_root: gltf::json::Root =
+        serde_json::from_str(&gltf_json).expect("Failed to deserialize glTF root");
+    let gltf_doc =
+        gltf::json::deserialize::from_str(&gltf_json).expect("Failed to deserialize glTF document");
+    let gltf_doc = gltf::Document::from_json(gltf_doc).expect("Failed to create glTF document");
+    let buffers = common::decode_inline_buffers(&gltf_root);
+    let images = common::decode_inline_images(&gltf_root);
 
-    // Load glTF
-    let gltf_path = test_dir.join("789.gltf");
-    let (gltf_doc, buffers, images) = gltf::import(&gltf_path).expect("Failed to load 789.gltf");
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pko_black_dragon_native_byte_roundtrip_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time should be after unix epoch")
+            .as_nanos()
+    ));
+    let import_dir = temp_dir.join("import");
 
-    // Import back to LAB
-    let new_lab = LwBoneFile::from_gltf(&gltf_doc, &buffers, &images)
-        .expect("Failed to import LAB from glTF");
+    let import_result =
+        Character::import_gltf_with_char_id_to_dir(gltf_doc, buffers, images, 725, &import_dir)
+            .expect("Failed to import native PKO glTF");
 
-    // Write new LAB
-    let temp_dir = std::env::temp_dir().join("pko_byte_test");
-    fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
-    let new_lab_path = temp_dir.join("0725_new.lab");
-
-    let new_lab_file = fs::File::create(&new_lab_path).expect("Failed to create new LAB");
-    let mut lab_writer = BufWriter::new(new_lab_file);
-    new_lab
-        .write_options(&mut lab_writer, binrw::Endian::Little, ())
-        .expect("Failed to write new LAB");
-    drop(lab_writer);
-
-    // Read both files as bytes
-    let original_bytes = fs::read(&lab_path).expect("Failed to read original LAB");
-    let new_bytes = fs::read(&new_lab_path).expect("Failed to read new LAB");
-
-    println!("📊 File sizes:");
-    println!("  Original: {} bytes", original_bytes.len());
-    println!("  New:      {} bytes", new_bytes.len());
-
-    // Check if sizes match
-    if original_bytes.len() != new_bytes.len() {
-        panic!("❌ File sizes don't match! Cannot proceed with byte comparison.");
-    }
-
-    // Find all differences
-    let mut diffs = Vec::new();
-    for (i, (orig, new)) in original_bytes.iter().zip(new_bytes.iter()).enumerate() {
-        if orig != new {
-            diffs.push((i, *orig, *new));
-        }
-    }
-
-    if diffs.is_empty() {
-        println!("✅ FILES ARE IDENTICAL!");
-        return;
-    }
-
-    println!(
-        "\n❌ Found {} byte differences ({:.2}%)",
-        diffs.len(),
-        (diffs.len() as f64 / original_bytes.len() as f64) * 100.0
-    );
-
-    // Analyze the pattern of differences
-    println!("\n🔍 First 20 differences:");
-    for (i, orig, new) in diffs.iter().take(20) {
-        println!(
-            "  Offset 0x{:08X} ({}): 0x{:02X} → 0x{:02X}",
-            i, i, orig, new
+    assert_eq!(import_result.mesh_count, lgo_files.len());
+    common::assert_binary_files_equal(&lab_path, &import_result.animation_file);
+    for (file_name, original_path) in lgo_files.iter().zip(lgo_paths.iter()) {
+        common::assert_binary_files_equal(
+            original_path,
+            imported_lgo_path(&import_result, file_name),
         );
     }
 
-    // Find ranges of differences
-    println!("\n📍 Difference ranges:");
-    let mut range_start = diffs[0].0;
-    let mut range_end = diffs[0].0;
-    let mut range_count = 1;
-
-    for i in 1..diffs.len() {
-        if diffs[i].0 == range_end + 1 {
-            range_end = diffs[i].0;
-            range_count += 1;
-        } else {
-            println!(
-                "  Range 0x{:08X}-0x{:08X} ({} bytes)",
-                range_start, range_end, range_count
-            );
-            range_start = diffs[i].0;
-            range_end = diffs[i].0;
-            range_count = 1;
-        }
-    }
-    println!(
-        "  Range 0x{:08X}-0x{:08X} ({} bytes)",
-        range_start, range_end, range_count
-    );
-
-    // Check if all new bytes are zero
-    let all_zero = diffs.iter().all(|(_, _, new)| *new == 0);
-    if all_zero {
-        println!("\n⚠️  ALL DIFFERENT BYTES IN NEW FILE ARE ZERO!");
-        println!("    This suggests data is not being populated during import.");
-    }
-
-    // Check if any original bytes are zero
-    let any_orig_zero = diffs.iter().any(|(_, orig, _)| *orig == 0);
-    println!("\n📈 Pattern analysis:");
-    println!("  All new bytes are zero: {}", all_zero);
-    println!("  Any original bytes are zero: {}", any_orig_zero);
-
-    // Check if differences are mostly in least significant bytes of floats
-    println!("\n🔬 Checking if differences are floating point precision issues...");
-    let mut lsb_diffs = 0;
-    for (offset, _, _) in &diffs {
-        // Check if this byte is the last byte of a 4-byte value (float LSB)
-        if offset % 4 == 3 || offset % 4 == 0 {
-            lsb_diffs += 1;
-        }
-    }
-    println!(
-        "  Differences at float LSB positions: {} / {} ({:.1}%)",
-        lsb_diffs,
-        diffs.len(),
-        (lsb_diffs as f64 / diffs.len() as f64) * 100.0
-    );
-
-    // Analyze magnitude of differences
-    let mut small_diffs = 0;
-    for (_, orig, new) in &diffs {
-        let diff = (*orig as i16 - *new as i16).abs();
-        if diff <= 2 {
-            small_diffs += 1;
-        }
-    }
-    println!(
-        "  Differences ≤2: {} / {} ({:.1}%)",
-        small_diffs,
-        diffs.len(),
-        (small_diffs as f64 / diffs.len() as f64) * 100.0
-    );
-
-    // Try to interpret some differences as floats
-    println!("\n🔢 Sample float comparisons (first 5 aligned 4-byte values with diffs):");
-    let mut float_samples = 0;
-    for i in (0..original_bytes.len() - 3).step_by(4) {
-        let has_diff = diffs.iter().any(|(off, _, _)| *off >= i && *off < i + 4);
-        if has_diff && float_samples < 5 {
-            let orig_bytes = [
-                original_bytes[i],
-                original_bytes[i + 1],
-                original_bytes[i + 2],
-                original_bytes[i + 3],
-            ];
-            let new_bytes = [
-                new_bytes[i],
-                new_bytes[i + 1],
-                new_bytes[i + 2],
-                new_bytes[i + 3],
-            ];
-            let orig_float = f32::from_le_bytes(orig_bytes);
-            let new_float = f32::from_le_bytes(new_bytes);
-            println!(
-                "  Offset 0x{:08X}: {:.6} vs {:.6} (diff: {:.9})",
-                i,
-                orig_float,
-                new_float,
-                orig_float - new_float
-            );
-            float_samples += 1;
-        }
-    }
-
-    panic!("Files are not byte-for-byte identical!");
+    fs::remove_dir_all(&temp_dir).ok();
 }

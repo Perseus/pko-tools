@@ -20,10 +20,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     client_paths, db,
+    item::{info::parse_item_table, Item},
     math::coord_transform::CoordTransform,
     projects::{self, project},
+    text_encoding,
 };
 use gltf::json as gltf;
+
+const MAIN_CHARACTER_MODEL_TYPE: u8 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Character {
@@ -134,6 +138,68 @@ impl Character {
         )
     }
 
+    fn character_model_file_path(project_dir: &Path, file_stem: &str) -> PathBuf {
+        client_paths::asset_file(
+            project_dir,
+            "model",
+            Path::new("character").join(format!("{file_stem}.lgo")),
+        )
+    }
+
+    fn item_model_name_for_character_model<'a>(item: &'a Item, model: u16) -> Option<&'a str> {
+        let model_name = match model {
+            0 => &item.model_lance,
+            1 => &item.model_carsise,
+            2 => &item.model_phyllis,
+            3 => &item.model_ami,
+            _ => return None,
+        }
+        .trim();
+
+        if model_name.is_empty() || model_name == "0" {
+            None
+        } else {
+            Some(model_name)
+        }
+    }
+
+    fn resolve_main_character_item_parts(&self, project_dir: &Path) -> Vec<(u32, PathBuf)> {
+        if self.model_type != MAIN_CHARACTER_MODEL_TYPE {
+            return Vec::new();
+        }
+
+        let Ok(items) = parse_item_table(project_dir) else {
+            return Vec::new();
+        };
+        let items_by_id: std::collections::HashMap<u32, Item> =
+            items.into_iter().map(|item| (item.id, item)).collect();
+        let part_item_ids = [
+            self.mesh_part_0,
+            self.mesh_part_1,
+            self.mesh_part_2,
+            self.mesh_part_3,
+            self.mesh_part_4,
+        ];
+
+        part_item_ids
+            .iter()
+            .filter(|item_id| **item_id != 0)
+            .filter_map(|item_id| {
+                let item = items_by_id.get(&(*item_id as u32))?;
+                let model_name = Self::item_model_name_for_character_model(item, self.model)?;
+                let path = Self::character_model_file_path(project_dir, model_name);
+                if !path.exists() {
+                    return None;
+                }
+                let model_id = Path::new(model_name)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.parse::<u32>().ok())?;
+                Some((model_id, path))
+            })
+            .collect()
+    }
+
     fn action_variant_part_group(&self, discovered: &[(u32, PathBuf)]) -> Vec<(u32, PathBuf)> {
         let action_variant = self.action_id % 100;
         if action_variant == 0 {
@@ -178,6 +244,11 @@ impl Character {
     }
 
     fn resolve_model_parts(&self, project_dir: &Path) -> Vec<(u32, PathBuf)> {
+        let item_parts = self.resolve_main_character_item_parts(project_dir);
+        if !item_parts.is_empty() {
+            return item_parts;
+        }
+
         let parts = self.get_parts();
         let mut resolved = Vec::new();
 
@@ -368,7 +439,7 @@ impl Character {
                 primitives: vec![primitive],
                 weights: None,
                 extensions: None,
-                extras: None,
+                extras: model.pko_metadata_extras(),
             });
         }
 
@@ -490,23 +561,13 @@ impl Character {
     }
 
     pub fn from_gltf(
-        gltf: Document,
-        buffers: Vec<buffer::Data>,
-        images: Vec<image::Data>,
+        _gltf: Document,
+        _buffers: Vec<buffer::Data>,
+        _images: Vec<image::Data>,
     ) -> anyhow::Result<Self> {
-        let animation_data =
-            super::animation::character::LwBoneFile::from_gltf(&gltf, &buffers, &images)?;
-        let file = File::create("./test_artifacts/test.lab")?;
-        let mut writer = BufWriter::new(file);
-        animation_data.write_options(&mut writer, binrw::Endian::Little, ())?;
-
-        let mesh_data =
-            CharacterGeometricModel::from_gltf(&gltf, &buffers, &images, 1, &animation_data)?;
-        let file = File::create("./test_artifacts/test.lgo")?;
-        let mut writer = BufWriter::new(file);
-        mesh_data.write_options(&mut writer, binrw::Endian::Little, ())?;
-
-        unimplemented!()
+        anyhow::bail!(
+            "Character::from_gltf cannot construct CharacterInfo metadata from glTF; use Character::import_gltf_with_char_id_to_dir to write LAB/LGO/texture files"
+        )
     }
 
     pub fn import_gltf_with_char_id(
@@ -515,49 +576,24 @@ impl Character {
         images: Vec<image::Data>,
         model_id: u32,
     ) -> anyhow::Result<(String, String)> {
-        let animation_data =
-            super::animation::character::LwBoneFile::from_gltf(&gltf, &buffers, &images)?;
+        let result = Self::import_gltf_with_char_id_to_dir(
+            gltf,
+            buffers,
+            images,
+            model_id,
+            "./imports/character",
+        )?;
 
-        // Count meshes in the glTF - each mesh becomes a separate LGO file
-        let mesh_count = mesh::CharacterMeshInfo::get_mesh_count(&gltf);
-
-        let animation_file_name = format!("{:0>4}.lab", model_id);
-
-        // Write animation file
-        let file = File::create(format!(
-            "./imports/character/animation/{}",
-            animation_file_name
-        ))?;
-        let mut writer = BufWriter::new(file);
-        animation_data.write_options(&mut writer, binrw::Endian::Little, ())?;
-
-        // Write each mesh as a separate LGO file
-        let mut mesh_file_names = Vec::new();
-        for mesh_idx in 0..mesh_count {
-            let mesh_data = CharacterGeometricModel::from_gltf_mesh(
-                &gltf,
-                &buffers,
-                &images,
-                model_id,
-                &animation_data,
-                mesh_idx,
-            )?;
-
-            // File naming: model_id * 1000000 + mesh_idx
-            // e.g., model 725: 0725000000.lgo, 0725000001.lgo
-            let mesh_file_name = format!("{:0>10}.lgo", model_id * 1000000 + mesh_idx as u32);
-
-            let file = File::create(format!("./imports/character/model/{}", mesh_file_name))?;
-            let mut writer = BufWriter::new(file);
-            mesh_data.write_options(&mut writer, binrw::Endian::Little, ())?;
-
-            mesh_file_names.push(mesh_file_name);
-        }
-
-        // Return the first mesh file name for backwards compatibility
-        let mesh_file_name = mesh_file_names
+        let animation_file_name = result
+            .animation_file
+            .file_name()
+            .map(|file_name| file_name.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("{:0>4}.lab", model_id));
+        let mesh_file_name = result
+            .mesh_files
             .first()
-            .cloned()
+            .and_then(|path| path.file_name())
+            .map(|file_name| file_name.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("{:0>10}.lgo", model_id * 1000000));
 
         Ok((animation_file_name, mesh_file_name))
@@ -570,46 +606,90 @@ impl Character {
         images: Vec<image::Data>,
         model_id: u32,
     ) -> anyhow::Result<ImportResult> {
+        Self::import_gltf_with_char_id_to_dir(
+            gltf,
+            buffers,
+            images,
+            model_id,
+            "./imports/character",
+        )
+    }
+
+    pub fn import_gltf_with_char_id_to_dir(
+        gltf: Document,
+        buffers: Vec<buffer::Data>,
+        images: Vec<image::Data>,
+        model_id: u32,
+        import_dir: impl AsRef<Path>,
+    ) -> anyhow::Result<ImportResult> {
+        let import_dir = import_dir.as_ref();
+        let animation_dir = import_dir.join("animation");
+        let model_dir = import_dir.join("model").join("character");
+        let texture_dir = import_dir.join("texture").join("character");
+        std::fs::create_dir_all(&animation_dir)?;
+        std::fs::create_dir_all(&model_dir)?;
+        std::fs::create_dir_all(&texture_dir)?;
+
         let animation_data =
             super::animation::character::LwBoneFile::from_gltf(&gltf, &buffers, &images)?;
 
-        // Count meshes in the glTF - each mesh becomes a separate LGO file
-        let mesh_count = mesh::CharacterMeshInfo::get_mesh_count(&gltf);
+        // PKO needs one LGO per renderable part. In glTF, a part can be represented
+        // as either a mesh or a material primitive inside a mesh.
+        let mesh_count = mesh::CharacterMeshInfo::get_primitive_count(&gltf);
 
         let animation_file_name = format!("{:0>4}.lab", model_id);
 
         // Write animation file
-        let file = File::create(format!(
-            "./imports/character/animation/{}",
-            animation_file_name
-        ))?;
+        let animation_file = animation_dir.join(animation_file_name);
+        let file = File::create(&animation_file)?;
         let mut writer = BufWriter::new(file);
         animation_data.write_options(&mut writer, binrw::Endian::Little, ())?;
 
-        // Write each mesh as a separate LGO file
-        let mut mesh_file_names = Vec::new();
-        for mesh_idx in 0..mesh_count {
-            let mesh_data = CharacterGeometricModel::from_gltf_mesh(
+        // Write each renderable primitive as a separate LGO file.
+        let mut mesh_files = Vec::new();
+        let mut texture_files = std::collections::BTreeSet::new();
+        for primitive_idx in 0..mesh_count {
+            let mesh_data = CharacterGeometricModel::from_gltf_primitive_with_texture_dir(
                 &gltf,
                 &buffers,
                 &images,
                 model_id,
                 &animation_data,
-                mesh_idx,
+                primitive_idx,
+                Some(&texture_dir),
             )?;
 
-            let mesh_file_name = format!("{:0>10}.lgo", model_id * 1000000 + mesh_idx as u32);
+            let mesh_file_name = gltf_primitive_file_name(&gltf, primitive_idx, model_id)
+                .unwrap_or_else(|| {
+                    format!("{:0>10}.lgo", model_id * 1000000 + primitive_idx as u32)
+                });
 
-            let file = File::create(format!("./imports/character/model/{}", mesh_file_name))?;
+            let mesh_file = model_dir.join(mesh_file_name);
+            let file = File::create(&mesh_file)?;
             let mut writer = BufWriter::new(file);
             mesh_data.write_options(&mut writer, binrw::Endian::Little, ())?;
 
-            mesh_file_names.push(mesh_file_name);
+            if let Some(material_seq) = mesh_data.material_seq.as_ref() {
+                for material in material_seq {
+                    for texture in &material.tex_seq {
+                        if let Some(texture_file_name) = fixed_cstr_file_name(&texture.file_name) {
+                            let texture_file = texture_dir.join(texture_file_name);
+                            if texture_file.exists() {
+                                texture_files.insert(texture_file);
+                            }
+                        }
+                    }
+                }
+            }
+
+            mesh_files.push(mesh_file);
         }
 
         Ok(ImportResult {
-            animation_file: animation_file_name,
-            mesh_files: mesh_file_names,
+            import_dir: import_dir.to_path_buf(),
+            animation_file,
+            mesh_files,
+            texture_files: texture_files.into_iter().collect(),
             mesh_count,
         })
     }
@@ -618,9 +698,179 @@ impl Character {
 /// Result of importing a glTF file
 #[derive(Debug)]
 pub struct ImportResult {
-    pub animation_file: String,
-    pub mesh_files: Vec<String>,
+    pub import_dir: PathBuf,
+    pub animation_file: PathBuf,
+    pub mesh_files: Vec<PathBuf>,
+    pub texture_files: Vec<PathBuf>,
     pub mesh_count: usize,
+}
+
+fn fixed_cstr_file_name(bytes: &[u8; super::animation::character::LW_MAX_NAME]) -> Option<String> {
+    let name = text_encoding::decode_gbk_cstr(bytes);
+    if name.is_empty() {
+        return None;
+    }
+
+    Path::new(&name)
+        .file_name()
+        .map(|file_name| file_name.to_string_lossy().to_string())
+}
+
+fn gltf_mesh_file_name(gltf: &Document, mesh_idx: usize, target_model_id: u32) -> Option<String> {
+    let name = gltf.meshes().nth(mesh_idx)?.name()?.trim();
+    gltf_mesh_file_name_from_name(name, target_model_id)
+}
+
+fn gltf_primitive_file_name(
+    gltf: &Document,
+    primitive_idx: usize,
+    target_model_id: u32,
+) -> Option<String> {
+    let mut current_idx = 0;
+    for mesh in gltf.meshes() {
+        let primitive_count = mesh.primitives().count();
+        if primitive_idx < current_idx + primitive_count {
+            if primitive_count == 1 {
+                return gltf_mesh_file_name(gltf, mesh.index(), target_model_id);
+            }
+            return None;
+        }
+        current_idx += primitive_count;
+    }
+    None
+}
+
+fn gltf_mesh_file_name_from_name(name: &str, target_model_id: u32) -> Option<String> {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(name)
+        .trim();
+    if stem.is_empty() || stem.len() > 10 || !stem.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+
+    let padded_stem = format!("{stem:0>10}");
+    if numeric_mesh_stem_belongs_to_model(&padded_stem, target_model_id) {
+        Some(format!("{padded_stem}.lgo"))
+    } else {
+        None
+    }
+}
+
+fn numeric_mesh_stem_belongs_to_model(stem: &str, target_model_id: u32) -> bool {
+    if stem.len() != 10 || !stem.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+
+    let encoded_model = stem[0..4].parse::<u32>().ok();
+    let encoded_suit = stem[4..6].parse::<u32>().ok();
+
+    encoded_model == Some(target_model_id)
+        || (encoded_model == Some(0)
+            && target_model_id <= 99
+            && encoded_suit == Some(target_model_id))
+}
+
+pub fn build_character_gltf_json_from_files(
+    lab_path: &Path,
+    lgo_paths: &[PathBuf],
+    texture_project_dir: &Path,
+    ct: Option<&CoordTransform>,
+) -> anyhow::Result<String> {
+    let animation = super::animation::character::LwBoneFile::from_file(lab_path.to_path_buf())?;
+    let models = lgo_paths
+        .iter()
+        .map(|path| model::CharacterGeometricModel::from_file(path.to_path_buf()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let mut fields_to_aggregate = GLTFFieldsToAggregate {
+        buffer: vec![],
+        buffer_view: vec![],
+        accessor: vec![],
+        image: vec![],
+        texture: vec![],
+        material: vec![],
+        sampler: vec![],
+        animation: vec![],
+        skin: vec![],
+        nodes: vec![],
+    };
+
+    let mut meshes = Vec::with_capacity(models.len());
+    for (index, model) in models.iter().enumerate() {
+        let primitive =
+            model.get_gltf_mesh_primitive(texture_project_dir, &mut fields_to_aggregate, ct)?;
+        let mesh_name = lgo_paths
+            .get(index)
+            .and_then(|path| path.file_stem())
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_else(|| index.to_string());
+        meshes.push(gltf::Mesh {
+            name: Some(mesh_name),
+            primitives: vec![primitive],
+            weights: None,
+            extensions: None,
+            extras: model.pko_metadata_extras(),
+        });
+    }
+
+    let mesh_count = meshes.len();
+    let (skin, nodes) =
+        animation.to_gltf_skin_and_nodes_multi(&mut fields_to_aggregate, mesh_count, ct);
+    fields_to_aggregate.skin.push(skin);
+    fields_to_aggregate.nodes.extend(nodes);
+
+    let helper_nodes: Vec<Vec<gltf::Node>> = models
+        .iter()
+        .enumerate()
+        .map(|(mesh_index, model)| model.get_gltf_helper_nodes_for_mesh(mesh_index, ct))
+        .collect();
+    let total_helper_nodes = helper_nodes.iter().map(Vec::len).sum::<usize>();
+    for nodes in helper_nodes {
+        fields_to_aggregate.nodes.extend(nodes);
+    }
+
+    animation.to_gltf_animations_and_sampler(&mut fields_to_aggregate, ct);
+
+    let mut scene_nodes = vec![Index::new(0)];
+    let skinned_mesh_start_idx = fields_to_aggregate.nodes.len() - total_helper_nodes - mesh_count;
+    for i in 0..mesh_count {
+        scene_nodes.push(Index::new((skinned_mesh_start_idx + i) as u32));
+    }
+    let helper_start_index = fields_to_aggregate.nodes.len() - total_helper_nodes;
+    for i in helper_start_index..fields_to_aggregate.nodes.len() {
+        scene_nodes.push(Index::new(i as u32));
+    }
+
+    let gltf = gltf::Root {
+        accessors: fields_to_aggregate.accessor,
+        animations: fields_to_aggregate.animation,
+        asset: gltf::Asset {
+            generator: Some("pko-tools".to_string()),
+            version: "2.0".to_string(),
+            ..Default::default()
+        },
+        buffers: fields_to_aggregate.buffer,
+        buffer_views: fields_to_aggregate.buffer_view,
+        images: fields_to_aggregate.image,
+        materials: fields_to_aggregate.material,
+        meshes,
+        nodes: fields_to_aggregate.nodes,
+        samplers: fields_to_aggregate.sampler,
+        scene: Some(Index::new(0)),
+        scenes: vec![gltf::Scene {
+            nodes: scene_nodes,
+            name: Some("DefaultScene".to_string()),
+            extensions: None,
+            extras: None,
+        }],
+        skins: fields_to_aggregate.skin,
+        textures: fields_to_aggregate.texture,
+        ..Default::default()
+    };
+
+    Ok(serde_json::to_string(&gltf)?)
 }
 
 pub fn get_character_gltf_json(
@@ -674,6 +924,81 @@ mod test {
     use ::gltf::{import, Gltf};
 
     use super::*;
+
+    fn item_info_row(
+        id: u32,
+        model_lance: &str,
+        model_carsise: &str,
+        model_phyllis: &str,
+        model_ami: &str,
+    ) -> String {
+        let mut fields = vec!["0".to_string(); 94];
+        fields[0] = id.to_string();
+        fields[1] = format!("Item_{id}");
+        fields[2] = String::new();
+        fields[3] = "0".to_string();
+        fields[4] = model_lance.to_string();
+        fields[5] = model_carsise.to_string();
+        fields[6] = model_phyllis.to_string();
+        fields[7] = model_ami.to_string();
+        fields[10] = "21".to_string();
+        fields.join("\t")
+    }
+
+    #[test]
+    fn target_model_mesh_file_name_preserves_matching_standard_stems() {
+        assert_eq!(
+            gltf_mesh_file_name_from_name("0725000000", 725),
+            Some("0725000000.lgo".to_string())
+        );
+        assert_eq!(
+            gltf_mesh_file_name_from_name("088000000", 88),
+            Some("0088000000.lgo".to_string())
+        );
+    }
+
+    #[test]
+    fn target_model_mesh_file_name_preserves_matching_player_stems() {
+        assert_eq!(
+            gltf_mesh_file_name_from_name("0000000000.lgo", 0),
+            Some("0000000000.lgo".to_string())
+        );
+        assert_eq!(
+            gltf_mesh_file_name_from_name("0000010000", 1),
+            Some("0000010000.lgo".to_string())
+        );
+        assert_eq!(
+            gltf_mesh_file_name_from_name("0000031001", 3),
+            Some("0000031001.lgo".to_string())
+        );
+    }
+
+    #[test]
+    fn target_model_mesh_file_name_rejects_foreign_or_nonnumeric_stems() {
+        assert_eq!(gltf_mesh_file_name_from_name("0000010000", 900), None);
+        assert_eq!(gltf_mesh_file_name_from_name("0725000000", 726), None);
+        assert_eq!(gltf_mesh_file_name_from_name("CharacterMesh", 725), None);
+    }
+
+    #[test]
+    fn imported_texture_file_collection_decodes_gbk_file_names() {
+        let mut bytes = [0; crate::animation::character::LW_MAX_NAME];
+        bytes[..8].copy_from_slice(&[0xb2, 0xe2, 0xca, 0xd4, b'.', b'b', b'm', b'p']);
+
+        assert_eq!(fixed_cstr_file_name(&bytes).as_deref(), Some("测试.bmp"));
+    }
+
+    #[test]
+    fn character_from_gltf_reports_supported_import_api() {
+        let root = ::gltf::json::deserialize::from_str(r#"{"asset":{"version":"2.0"}}"#).unwrap();
+        let doc = Document::from_json(root).unwrap();
+
+        let error = Character::from_gltf(doc, Vec::new(), Vec::new())
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("import_gltf_with_char_id_to_dir"));
+    }
 
     #[test]
     #[ignore = "relies on local test_artifacts/test.gltf"]
@@ -757,6 +1082,76 @@ mod test {
         let parts = character.resolve_model_parts(&root);
         let ids: Vec<u32> = parts.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, vec![3001000100, 3001000101]);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn main_character_parts_resolve_through_iteminfo_modules() {
+        let root = std::env::temp_dir().join(format!(
+            "pko_tools_main_character_iteminfo_parts_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let table_dir = root.join("scripts").join("table");
+        let character_dir = root.join("model").join("character");
+        std::fs::create_dir_all(&table_dir).unwrap();
+        std::fs::create_dir_all(&character_dir).unwrap();
+
+        std::fs::write(character_dir.join("0003000000.lgo"), []).unwrap();
+        std::fs::write(character_dir.join("0003000001.lgo"), []).unwrap();
+        for file_name in [
+            "0003610001.lgo",
+            "0003000000.lgo",
+            "0003610002.lgo",
+            "0003610003.lgo",
+            "0003610004.lgo",
+        ] {
+            std::fs::write(character_dir.join(file_name), []).unwrap();
+        }
+        std::fs::write(
+            table_dir.join("ItemInfo.txt"),
+            [
+                item_info_row(2246, "0", "0", "0", "0003610001"),
+                item_info_row(255, "0000000000", "0001000000", "0002000000", "0003000000"),
+                item_info_row(464, "0000610002", "0001610002", "0002610002", "0003610002"),
+                item_info_row(640, "0000610003", "0001610003", "0002610003", "0003610003"),
+                item_info_row(816, "0000610004", "0001610004", "0002610004", "0003610004"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let character = Character {
+            id: 4,
+            name: "Lady 2".to_string(),
+            action_id: 4,
+            ctrl_type: 1,
+            eeff_id: 0,
+            effect_action_id: String::new(),
+            feff_id: String::new(),
+            icon_name: String::new(),
+            mesh_part_0: 2246,
+            mesh_part_1: 255,
+            mesh_part_2: 464,
+            mesh_part_3: 640,
+            mesh_part_4: 816,
+            mesh_part_5: 0,
+            mesh_part_6: 0,
+            mesh_part_7: 0,
+            model: 3,
+            model_type: MAIN_CHARACTER_MODEL_TYPE,
+            shadow: 0,
+            suit_id: 0,
+            suit_num: 100,
+        };
+
+        let parts = character.resolve_model_parts(&root);
+        let ids: Vec<u32> = parts.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![3610001, 3000000, 3610002, 3610003, 3610004]);
 
         let _ = std::fs::remove_dir_all(root);
     }

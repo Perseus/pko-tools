@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { build } from "vite";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { spawnSync } from "node:child_process";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = parseArgs(process.argv.slice(2));
@@ -47,9 +48,8 @@ if (!browser) {
   process.exit(2);
 }
 
-const htmlRelativePath = `scripts/.effect-tools-capture.${process.pid}.${Date.now()}.tmp.html`;
-const htmlPath = join(repoRoot, htmlRelativePath);
-let vite = null;
+const captureDir = mkdtempSync(join(tmpdir(), "pko-effect-browser-"));
+const htmlPath = join(captureDir, "index.html");
 
 class ReportedFailure extends Error {
   constructor(code) {
@@ -59,48 +59,48 @@ class ReportedFailure extends Error {
 }
 
 try {
-  writeFileSync(
-    htmlPath,
-    buildHarnessHtml(inputMode, captureData, textureBundle, modelBundle, { width, height, sampleTime }),
-    "utf8",
-  );
-
-  const port = await getFreePort();
-  vite = spawn(process.execPath, [
-    join(repoRoot, "node_modules/vite/bin/vite.js"),
-    "--host",
-    "127.0.0.1",
-    "--port",
-    String(port),
-    "--strictPort",
-  ], {
-    cwd: repoRoot,
-    stdio: ["ignore", "pipe", "pipe"],
+  const entry = "virtual:pko-effect-capture";
+  await build({
+    root: repoRoot,
+    logLevel: "error",
+    define: { "process.env.NODE_ENV": JSON.stringify("production") },
+    plugins: [{
+      name: "capture-entry",
+      resolveId: id => id === entry ? "\0" + entry : null,
+      load: id => id === "\0" + entry
+        ? buildHarnessScript(inputMode, captureData, textureBundle, modelBundle, { width, height, sampleTime })
+        : null,
+    }],
+    build: {
+      outDir: captureDir, emptyOutDir: false, copyPublicDir: false, minify: false,
+      lib: { entry, name: "PkoCapture", formats: ["iife"], fileName: () => "capture.js" },
+      rollupOptions: { input: entry },
+    },
   });
-
-  const viteOutput = [];
-  vite.stdout.on("data", (chunk) => viteOutput.push(chunk.toString()));
-  vite.stderr.on("data", (chunk) => viteOutput.push(chunk.toString()));
-
-  const url = `http://127.0.0.1:${port}/${htmlRelativePath}`;
-  await waitForUrl(url, vite);
+  writeFileSync(htmlPath, `<!doctype html><meta charset="utf-8"><pre id="out">pending</pre>
+<script>window.onerror = (error) => { document.getElementById("out").textContent = JSON.stringify({pass:false, error}); };</script>
+<script src="capture.js"></script>`);
 
   const result = spawnSync(browser, [
     "--headless=new",
+    `--user-data-dir=${join(captureDir, "profile")}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-extensions",
     "--disable-gpu",
     "--virtual-time-budget=5000",
     "--dump-dom",
-    url,
+    pathToFileURL(htmlPath).href,
   ], {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
     timeout: 15000,
+    windowsHide: true,
   });
-
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    process.stderr.write(result.stderr);
-    process.stderr.write(viteOutput.join(""));
+  if (result.error || result.status !== 0) {
+    process.stderr.write(result.stderr || "");
+    if (result.error) throw result.error;
     throw new ReportedFailure(result.status ?? 1);
   }
 
@@ -108,7 +108,6 @@ try {
   if (!match || match[1] === "pending") {
     console.error("Capture harness did not emit a completed JSON result.");
     process.stderr.write(result.stderr);
-    process.stderr.write(viteOutput.join(""));
     throw new ReportedFailure(1);
   }
 
@@ -186,10 +185,7 @@ try {
     throw error;
   }
 } finally {
-  if (vite) {
-    vite.kill();
-  }
-  rmSync(htmlPath, { force: true });
+  rmSync(captureDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
 function parseArgs(argv) {
@@ -262,12 +258,8 @@ shape for supported particle-system capture slices. This runner is headless
 and renders pko-tools candidate BMPs only; it does not launch the game client.`);
 }
 
-function buildHarnessHtml(captureKind, captureData, textureBundle, modelBundle, options) {
-  return `<!doctype html>
-<meta charset="utf-8">
-<body>
-<pre id="out">pending</pre>
-<script type="module">
+function buildHarnessScript(captureKind, captureData, textureBundle, modelBundle, options) {
+  return `
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import {
@@ -1726,8 +1718,7 @@ function uint8ToBase64(value) {
   }
   return btoa(binary);
 }
-</script>
-</body>`;
+`;
 }
 
 function writeBmp24(width, height, rgbaBottomUp) {
@@ -1790,40 +1781,6 @@ function findBrowser() {
   }
 
   return null;
-}
-
-async function waitForUrl(url, processHandle) {
-  const started = Date.now();
-  while (Date.now() - started < 15000) {
-    if (processHandle.exitCode !== null) {
-      throw new Error(`Vite exited early with code ${processHandle.exitCode}`);
-    }
-    try {
-      const response = await fetch(url);
-      if (response.ok) return;
-    } catch {
-      // Wait and retry.
-    }
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
-  }
-  throw new Error(`Timed out waiting for ${url}`);
-}
-
-async function getFreePort() {
-  return new Promise((resolvePromise, reject) => {
-    const server = createServer();
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      server.close(() => {
-        if (address && typeof address === "object") {
-          resolvePromise(address.port);
-        } else {
-          reject(new Error("Unable to allocate a local port"));
-        }
-      });
-    });
-  });
 }
 
 function decodeHtmlEntities(value) {

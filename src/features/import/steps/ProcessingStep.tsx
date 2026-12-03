@@ -1,11 +1,11 @@
 import { Progress } from "@/components/ui/progress";
 import { Button } from "@/components/ui/button";
-import { invokeTimed as invoke } from "@/commands/invokeTimed";
 import { useAtom } from "jotai";
 import { importWizardStateAtom } from "@/store/import";
 import { Loader2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { importItemFromGltf } from "@/commands/item";
+import { importCharacterFromGltf } from "@/commands/import";
 
 export function ProcessingStep() {
   const [state, setState] = useAtom(importWizardStateAtom);
@@ -40,19 +40,19 @@ export function ProcessingStep() {
           // Character import
           setProgress(20);
           const modelIdInt = parseInt(state.modelId);
-          const response = await invoke<string>("import_character_from_gltf", {
-            modelId: modelIdInt,
-            filePath: state.filePath,
-          });
+          const response = await importCharacterFromGltf(modelIdInt, state.filePath!);
           setProgress(90);
 
           setState((prev) => ({
             ...prev,
             isProcessing: false,
             result: {
-              lgo_file: response,
-              texture_files: [],
-              import_dir: "",
+              lab_file: response.lab_file,
+              lgo_file: response.lgo_file,
+              lgo_files: response.lgo_files,
+              texture_files: response.texture_files,
+              import_dir: response.import_dir,
+              mesh_count: response.mesh_count,
             },
             step: "result",
           }));

@@ -44,9 +44,81 @@ export const getNextAvailableModelId = async (
 export const registerImportedCharacter = async (
   projectId: string,
   modelId: number,
-  name: string
+  name: string,
+  meshCount = 1
 ): Promise<{ character_id: number }> => {
-  return invoke("register_imported_character", { projectId, modelId, name });
+  return invoke("register_imported_character", {
+    projectId,
+    modelId,
+    name,
+    meshCount,
+  });
+};
+
+export type CharacterImportResult = {
+  lab_file: string;
+  lgo_file: string;
+  lgo_files: string[];
+  texture_files: string[];
+  import_dir: string;
+  mesh_count: number;
+};
+
+export type CharacterInstallResult = {
+  installed_files: string[];
+  installed_count: number;
+};
+
+export type CharacterClientCompatibilityReport = {
+  model_id: number;
+  compatible: boolean;
+  character_id: number | null;
+  character_name: string | null;
+  animation_file: string | null;
+  lgo_files: string[];
+  texture_files: string[];
+  errors: string[];
+  warnings: string[];
+};
+
+export const importCharacterFromGltf = async (
+  modelId: number,
+  filePath: string
+): Promise<CharacterImportResult> => {
+  return invoke("import_character_from_gltf", { modelId, filePath });
+};
+
+export const installImportedCharacterFiles = async (
+  projectId: string,
+  labFile: string,
+  lgoFiles: string[],
+  textureFiles: string[],
+  overwrite = false
+): Promise<CharacterInstallResult> => {
+  return invoke("install_imported_character_files", {
+    projectId,
+    labFile,
+    lgoFiles,
+    textureFiles,
+    overwrite,
+  });
+};
+
+export const checkImportedCharacterClientCompatibility = async (
+  projectId: string,
+  modelId: number
+): Promise<CharacterClientCompatibilityReport> => {
+  return invoke("check_imported_character_client_compatibility", {
+    projectId,
+    modelId,
+  });
+};
+
+export const loadCharacterImportPreview = async (
+  labFile: string,
+  lgoFiles: string[]
+): Promise<string> => {
+  return invoke("load_character_import_preview", { labFile, lgoFiles });
 };
 
 // Retarget commands

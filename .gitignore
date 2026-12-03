@@ -54,5 +54,7 @@ __pycache__/
 *.pyc
 
 .tmp/
+# Workstation test runs, including staged copies of the original game client
+/tmp/
 
 unity-export

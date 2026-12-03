@@ -11,6 +11,7 @@ import {
 import { selectedMapAtom } from "@/store/map";
 import MapPlacementBrowser from "./MapPlacementBrowser";
 import MapChunkedWorkbench from "./MapChunkedWorkbench";
+import UnityMapActions from "./UnityMapActions";
 import { Maximize2, PanelRightOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { MapPlacementRecord, MapSelectedTile } from "@/types/map";
@@ -344,12 +345,13 @@ export default function MapWorkbench() {
   return (
     <div
       data-testid="map-workbench-shell"
-      className="relative h-full min-h-0 w-full min-w-0 overflow-hidden"
+      className="relative flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden"
     >
+      <UnityMapActions map={selectedMap.name} />
       <div
         ref={stageRef}
         data-testid="map-workbench-stage"
-        className="relative h-full min-h-0 w-full min-w-0 overflow-hidden p-3"
+        className="relative min-h-0 w-full min-w-0 flex-1 overflow-hidden p-3"
         onKeyDownCapture={handleWorkbenchKeyDown}
       >
         <div

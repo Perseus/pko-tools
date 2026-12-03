@@ -1,4 +1,5 @@
 import { atom } from "jotai";
+import { isImportModelIdValid } from "@/features/import/modelId";
 import {
   INITIAL_WIZARD_STATE,
   type ImportWizardState,
@@ -64,9 +65,13 @@ export const canGoNextAtom = atom((get) => {
     case "file-selection":
       return state.filePath !== null;
     case "preview":
-      return state.validationReport !== null;
+      return (
+        state.validationReport !== null &&
+        state.validationReport.is_valid &&
+        state.validationReport.error_count === 0
+      );
     case "configuration":
-      return state.modelId.length > 0;
+      return isImportModelIdValid(state.modelId, state.importType);
     case "processing":
       return !state.isProcessing;
     case "result":

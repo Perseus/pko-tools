@@ -100,39 +100,14 @@ impl CoordTransform {
     /// Input/output: column-major [f32; 16] as used by cgmath and glTF node matrices.
     /// Same basis change as `matrix4()` but avoids row-major ↔ column-major reshaping.
     pub fn matrix4_col_major(&self, m: [f32; 16]) -> [f32; 16] {
-        // Feed directly into cgmath (already column-major)
-        let mat = Matrix4::new(
-            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13],
-            m[14], m[15],
-        );
-
-        let b = Matrix4::new(
-            // Maps (x,y,z) -> (x, z, y) — Y↔Z swap, det=-1 (LH→RH)
-            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        );
-        let b_inv = b.transpose();
-
-        let result = b * mat * b_inv;
-
-        // Output column-major [f32; 16]
-        [
-            result[0][0],
-            result[0][1],
-            result[0][2],
-            result[0][3],
-            result[1][0],
-            result[1][1],
-            result[1][2],
-            result[1][3],
-            result[2][0],
-            result[2][1],
-            result[2][2],
-            result[2][3],
-            result[3][0],
-            result[3][1],
-            result[3][2],
-            result[3][3],
-        ]
+        let axis = [0usize, 2, 1, 3];
+        let mut out = [0.0f32; 16];
+        for col in 0..4 {
+            for row in 0..4 {
+                out[col * 4 + row] = m[axis[col] * 4 + axis[row]];
+            }
+        }
+        out
     }
 
     /// Reverse triangle winding to compensate for det=-1 reflection.
@@ -294,6 +269,25 @@ mod tests {
             "tz: expected 20, got {}",
             result[3][2]
         );
+    }
+
+    #[test]
+    fn matrix4_col_major_roundtrip_preserves_signed_zero_bits() {
+        let ct = CoordTransform::new();
+        let matrix = [
+            1.0, -0.0, 0.0, 0.0, 0.0, 1.0, -0.0, 0.0, 0.0, -0.0, 1.0, 0.0, -0.0, 0.0, 0.0, 1.0,
+        ];
+
+        let transformed = ct.matrix4_col_major(matrix);
+        let restored = ct.matrix4_col_major(transformed);
+
+        for (index, (original, restored)) in matrix.iter().zip(restored.iter()).enumerate() {
+            assert_eq!(
+                original.to_bits(),
+                restored.to_bits(),
+                "matrix element {index} did not preserve signed zero bits"
+            );
+        }
     }
 
     #[test]

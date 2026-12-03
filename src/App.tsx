@@ -1,20 +1,14 @@
-import {
-  Routes,
-  Route,
-  useNavigate,
-} from "react-router";
+import { Routes, Route } from "react-router";
 
 import "./assets/index.css";
 import SideNav from "./components/SideNav/SideNav";
 import { SidebarProvider } from "./components/ui/sidebar";
-import { getCurrentProject, getProjectList } from "./commands/project";
-import { useAtom } from "jotai";
-import { currentProjectAtom, projectListAtom } from "./store/project";
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense } from "react";
 import WorkspaceNavigator from "./components/WorkspaceNavigator/WorkspaceNavigator";
 import { Toaster } from "./components/ui/toaster";
 import { ImportWizard } from "./features/import/ImportWizard";
 import { ActionKernelProvider, CommandPalette } from "./features/actions";
+import { useProjectRouting } from "./appRoute";
 
 const CharacterPage = lazy(() => import("./pages/characters"));
 const EffectsPage = lazy(() => import("./pages/effects-v2"));
@@ -25,27 +19,15 @@ const BuildingsPage = lazy(() => import("./pages/buildings"));
 const ProjectCreator = lazy(() => import("./pages/project-creator/ProjectCreator"));
 
 function App() {
-  const [, setCurrentProject] = useAtom(currentProjectAtom);
-  const [, setProjectList] = useAtom(projectListAtom);
-  const navigate = useNavigate();
-
-  useEffect(() => {
-    async function bootstrap() {
-      const [currentProject, projectList] = await Promise.all([
-        getCurrentProject(),
-        getProjectList(),
-      ]);
-
-      setCurrentProject(currentProject);
-      setProjectList(projectList);
-
-      if (projectList.length === 0) {
-        navigate("/project-creator");
-      }
-    }
-
-    bootstrap();
-  }, []);
+  const projectError = useProjectRouting();
+  if (projectError !== null) {
+    return (
+      <main className="p-6" role="alert">
+        <p>Could not open your saved projects. {projectError}</p>
+        <button className="mt-2 underline" onClick={() => window.location.reload()}>Retry</button>
+      </main>
+    );
+  }
 
   return (
     <SidebarProvider>

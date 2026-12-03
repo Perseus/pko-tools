@@ -34,14 +34,19 @@ pub async fn register_imported_character(
     project_id: String,
     model_id: u32,
     name: String,
+    mesh_count: Option<u32>,
 ) -> Result<RegisterResult, String> {
     let project_id =
         uuid::Uuid::from_str(&project_id).map_err(|_| "Invalid project id".to_string())?;
     let project = Project::get_project(project_id).map_err(|e| e.to_string())?;
 
-    let character_id =
-        super::register_character(project.project_directory.as_ref(), model_id, &name)
-            .map_err(|e| e.to_string())?;
+    let character_id = super::register_character_with_mesh_count(
+        project.project_directory.as_ref(),
+        model_id,
+        &name,
+        mesh_count.unwrap_or(1) as usize,
+    )
+    .map_err(|e| e.to_string())?;
 
     Ok(RegisterResult { character_id })
 }

@@ -1694,6 +1694,7 @@ export default function MapChunkedWorkbench({
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
   const compactInspectorAutoCollapsedRef = useRef(false);
   const [drawVersion, setDrawVersion] = useState(0);
+  const lastPaintedImageVersion = useRef(drawVersion);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -6535,8 +6536,12 @@ export default function MapChunkedWorkbench({
   }, [draw]);
 
   useEffect(() => {
+    // Let the queued frame handle pointer movement. Newly loaded imagery can
+    // paint immediately using the current drag position.
+    if (dragAnimationFrameRef.current !== null && lastPaintedImageVersion.current === drawVersion) return;
     draw(transformRef.current);
-  }, [draw, transform]);
+    lastPaintedImageVersion.current = drawVersion;
+  }, [draw, drawVersion, transform]);
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (event.button !== 0) {

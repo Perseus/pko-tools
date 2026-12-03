@@ -37,6 +37,7 @@ use crate::{
         self, coord_transform::CoordTransform, matrix4_to_quaternion, LwMatrix43, LwMatrix44,
         LwQuaternion, LwVector3,
     },
+    text_encoding,
 };
 
 // Constants
@@ -51,6 +52,7 @@ pub const BONE_KEY_TYPE_QUAT: u32 = 3;
 // Animation resampling constants
 const TARGET_FPS: f32 = 30.0;
 const FRAME_DURATION: f32 = 1.0 / TARGET_FPS;
+const PKO_COORDINATE_SPACE_GLTF_Y_UP: &str = "gltf_y_up_from_pko_lh_z_up";
 
 /// Represents a single keyframe with its time and value
 #[derive(Debug, Clone)]
@@ -89,17 +91,8 @@ pub struct LwBoneInfoHeader {
 #[br(little)]
 #[bw(little)]
 pub struct LwBoneBaseInfo {
-    #[br(map = |raw_name: [u8; LW_MAX_NAME]| {
-        let end = raw_name.iter().position(|&b| b == 0).unwrap_or(LW_MAX_NAME);
-        String::from_utf8_lossy(&raw_name[..end]).to_string()
-    })]
-    #[bw(map = |name: &String| {
-        let mut raw_name = [0u8; LW_MAX_NAME];
-        let bytes = name.as_bytes();
-        raw_name[..bytes.len()].copy_from_slice(bytes);
-        raw_name[bytes.len()] = b'\0';
-        raw_name
-    })]
+    #[br(map = |raw_name: [u8; LW_MAX_NAME]| text_encoding::decode_gbk_cstr(&raw_name))]
+    #[bw(map = |name: &String| text_encoding::encode_gbk_cstr::<LW_MAX_NAME>(name))]
     pub name: String,
 
     pub id: u32,
@@ -146,6 +139,12 @@ pub struct LwBoneFile {
 
     pub dummy_seq: Vec<LwBoneDummyInfo>,
     pub key_seq: Vec<LwBoneKeyInfo>,
+
+    #[serde(skip)]
+    pub source_bytes: Option<Vec<u8>>,
+
+    #[serde(skip)]
+    pub prefer_source_bytes: bool,
 }
 
 impl BinWrite for LwBoneFile {
@@ -157,6 +156,13 @@ impl BinWrite for LwBoneFile {
         endian: binrw::Endian,
         args: Self::Args<'_>,
     ) -> BinResult<()> {
+        if self.prefer_source_bytes {
+            if let Some(source_bytes) = self.source_bytes.as_ref() {
+                writer.write_all(source_bytes)?;
+                return Ok(());
+            }
+        }
+
         u32::write_options(&self.version, writer, endian, ())?;
         self.header.write_options(writer, endian, ())?;
         Vec::write_options(&self.base_seq, writer, endian, ())?;
@@ -238,11 +244,38 @@ impl LwBoneFile {
         Ok(times)
     }
 
+    fn restore_vec3_from_gltf(value: LwVector3, ct: Option<&CoordTransform>) -> LwVector3 {
+        if let Some(ct) = ct {
+            let [x, y, z] = ct.position(value.to_slice());
+            LwVector3(Vector3::new(x, y, z))
+        } else {
+            value
+        }
+    }
+
+    fn restore_quat_from_gltf(value: LwQuaternion, ct: Option<&CoordTransform>) -> LwQuaternion {
+        if let Some(ct) = ct {
+            let [x, y, z, w] = ct.quaternion(value.to_slice());
+            LwQuaternion(Quaternion::new(w, x, y, z).normalize())
+        } else {
+            value
+        }
+    }
+
+    fn restore_matrix44_from_gltf(value: LwMatrix44, ct: Option<&CoordTransform>) -> LwMatrix44 {
+        if let Some(ct) = ct {
+            LwMatrix44::from_slice(&ct.matrix4_col_major(value.to_slice()))
+        } else {
+            value
+        }
+    }
+
     /// Read Vec3 keyframe values (handles CUBICSPLINE tangent data)
     fn read_vec3_keyframes(
         sampler: &gltf::animation::Sampler,
         buffers: &[buffer::Data],
         times: &[f32],
+        ct: Option<&CoordTransform>,
     ) -> anyhow::Result<AnimationChannelData<LwVector3>> {
         let output = sampler.output();
         let output_view = output
@@ -266,9 +299,18 @@ impl LwBoneFile {
         for i in 0..keyframe_count {
             if is_cubic {
                 // CUBICSPLINE: read in_tangent, value, out_tangent
-                let in_tangent = LwVector3::read_options(&mut reader, binrw::Endian::Little, ())?;
-                let value = LwVector3::read_options(&mut reader, binrw::Endian::Little, ())?;
-                let out_tangent = LwVector3::read_options(&mut reader, binrw::Endian::Little, ())?;
+                let in_tangent = Self::restore_vec3_from_gltf(
+                    LwVector3::read_options(&mut reader, binrw::Endian::Little, ())?,
+                    ct,
+                );
+                let value = Self::restore_vec3_from_gltf(
+                    LwVector3::read_options(&mut reader, binrw::Endian::Little, ())?,
+                    ct,
+                );
+                let out_tangent = Self::restore_vec3_from_gltf(
+                    LwVector3::read_options(&mut reader, binrw::Endian::Little, ())?,
+                    ct,
+                );
                 keyframes.push(Keyframe {
                     time: times[i],
                     value,
@@ -276,7 +318,10 @@ impl LwBoneFile {
                 });
             } else {
                 // LINEAR/STEP: read value only
-                let value = LwVector3::read_options(&mut reader, binrw::Endian::Little, ())?;
+                let value = Self::restore_vec3_from_gltf(
+                    LwVector3::read_options(&mut reader, binrw::Endian::Little, ())?,
+                    ct,
+                );
                 keyframes.push(Keyframe {
                     time: times[i],
                     value,
@@ -296,6 +341,7 @@ impl LwBoneFile {
         sampler: &gltf::animation::Sampler,
         buffers: &[buffer::Data],
         times: &[f32],
+        ct: Option<&CoordTransform>,
     ) -> anyhow::Result<AnimationChannelData<LwQuaternion>> {
         let output = sampler.output();
         let output_view = output
@@ -318,18 +364,28 @@ impl LwBoneFile {
 
         for i in 0..keyframe_count {
             if is_cubic {
-                let in_tangent =
-                    LwQuaternion::read_options(&mut reader, binrw::Endian::Little, ())?;
-                let value = LwQuaternion::read_options(&mut reader, binrw::Endian::Little, ())?;
-                let out_tangent =
-                    LwQuaternion::read_options(&mut reader, binrw::Endian::Little, ())?;
+                let in_tangent = Self::restore_quat_from_gltf(
+                    LwQuaternion::read_options(&mut reader, binrw::Endian::Little, ())?,
+                    ct,
+                );
+                let value = Self::restore_quat_from_gltf(
+                    LwQuaternion::read_options(&mut reader, binrw::Endian::Little, ())?,
+                    ct,
+                );
+                let out_tangent = Self::restore_quat_from_gltf(
+                    LwQuaternion::read_options(&mut reader, binrw::Endian::Little, ())?,
+                    ct,
+                );
                 keyframes.push(Keyframe {
                     time: times[i],
                     value: LwQuaternion(value.0.normalize()),
                     tangents: Some((in_tangent, out_tangent)),
                 });
             } else {
-                let value = LwQuaternion::read_options(&mut reader, binrw::Endian::Little, ())?;
+                let value = Self::restore_quat_from_gltf(
+                    LwQuaternion::read_options(&mut reader, binrw::Endian::Little, ())?,
+                    ct,
+                );
                 keyframes.push(Keyframe {
                     time: times[i],
                     value: LwQuaternion(value.0.normalize()),
@@ -688,6 +744,21 @@ impl LwBoneFile {
         fields_to_aggregate.buffer_view.push(ibm_buffer_view);
         fields_to_aggregate.accessor.push(ibm_accessor);
 
+        let pko_lab_source_buffer = self.source_bytes.as_ref().map(|source_bytes| {
+            let source_buffer_index = fields_to_aggregate.buffer.len();
+            fields_to_aggregate.buffer.push(Buffer {
+                byte_length: USize64(source_bytes.len() as u64),
+                uri: Some(format!(
+                    "data:application/octet-stream;base64,{}",
+                    BASE64_STANDARD.encode(source_bytes)
+                )),
+                extensions: None,
+                extras: Default::default(),
+                name: Some("PkoLabSourceBytes".to_string()),
+            });
+            source_buffer_index
+        });
+
         // Create one skinned mesh node per mesh
         // Each node references a different mesh but shares the same skin
         for mesh_idx in 0..mesh_count {
@@ -700,11 +771,20 @@ impl LwBoneFile {
         }
 
         // Store LAB file version info in skin extras for round-trip preservation
-        let skin_extras = RawValue::from_string(format!(
-            r#"{{"lab_version":{},"lab_old_version":{}}}"#,
-            self.version, self.old_version
-        ))
-        .unwrap();
+        let mut skin_extras_json = json!({
+            "lab_version": self.version,
+            "lab_old_version": self.old_version,
+        });
+        if ct.is_some() {
+            skin_extras_json["pko_coordinate_space"] = json!(PKO_COORDINATE_SPACE_GLTF_Y_UP);
+        }
+        if let Some(source_buffer) = pko_lab_source_buffer {
+            skin_extras_json["pko_lab"] = json!({
+                "source_buffer": source_buffer,
+                "source_byte_length": self.source_bytes.as_ref().map_or(0, Vec::len),
+            });
+        }
+        let skin_extras = RawValue::from_string(skin_extras_json.to_string()).unwrap();
 
         let skin = Skin {
             inverse_bind_matrices: Some(Index::new(ibm_accessor_index as u32)),
@@ -1514,13 +1594,6 @@ impl LwBoneFile {
         buffers: &Vec<buffer::Data>,
         images: &Vec<image::Data>,
     ) -> anyhow::Result<Self> {
-        let nodes = gltf.nodes();
-        let animations = gltf.animations();
-
-        if animations.len() == 0 {
-            return Err(anyhow::anyhow!("No animations found"));
-        }
-
         // BUG FIX #4: Use skin.joints() as single source of truth for bones
         // This ensures LAB and LGO reference the same skeleton
         let skin = gltf
@@ -1528,23 +1601,48 @@ impl LwBoneFile {
             .nth(0)
             .ok_or(anyhow::anyhow!("No skin found in glTF file"))?;
 
-        // Extract LAB version info from skin extras if available
-        let (lab_version, lab_old_version) = if let Some(extras) = skin.extras() {
-            let extras_str = extras.get();
-            let parsed: serde_json::Value =
-                serde_json::from_str(extras_str).unwrap_or(serde_json::json!({}));
-            let version = parsed
-                .get("lab_version")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(4101) as u32;
-            let old_version = parsed
-                .get("lab_old_version")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32;
-            (version, old_version)
-        } else {
-            (4101, 0) // Default values if not found
-        };
+        // Extract LAB version info from skin extras if available.
+        // Missing extras means an external standards-compliant glTF, so assume
+        // it needs conversion back into PKO's left-handed Z-up space.
+        let has_skin_extras = skin.extras().is_some();
+        let (lab_version, lab_old_version, source_bytes, coordinate_space) =
+            if let Some(extras) = skin.extras() {
+                let extras_str = extras.get();
+                let parsed: serde_json::Value =
+                    serde_json::from_str(extras_str).unwrap_or(serde_json::json!({}));
+                let version = parsed
+                    .get("lab_version")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(4101) as u32;
+                let old_version = parsed
+                    .get("lab_old_version")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let source_bytes = parsed.get("pko_lab").and_then(|pko_lab| {
+                    let source_buffer = pko_lab.get("source_buffer")?.as_u64()? as usize;
+                    let expected_len = pko_lab
+                        .get("source_byte_length")
+                        .and_then(|value| value.as_u64())
+                        .map(|value| value as usize);
+                    let bytes = buffers.get(source_buffer)?.0.clone();
+                    if expected_len.map_or(true, |len| len == bytes.len()) {
+                        Some(bytes)
+                    } else {
+                        None
+                    }
+                });
+                let coordinate_space = parsed
+                    .get("pko_coordinate_space")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string);
+                (version, old_version, source_bytes, coordinate_space)
+            } else {
+                (4101, 0, None, None) // Default values if not found
+            };
+        let coordinate_restore = (!has_skin_extras
+            || coordinate_space.as_deref() == Some(PKO_COORDINATE_SPACE_GLTF_Y_UP))
+        .then(CoordTransform::new);
+        let coordinate_restore = coordinate_restore.as_ref();
 
         let mut bones: Vec<LwBoneBaseInfo> = vec![];
         let mut bone_idx_to_vec_idx = HashMap::<u32, u32>::new();
@@ -1592,6 +1690,7 @@ impl LwBoneFile {
                         mat_array[3][2],
                         mat_array[3][3],
                     ));
+                    let mat = Self::restore_matrix44_from_gltf(mat, coordinate_restore);
 
                     let dummy_info = LwBoneDummyInfo {
                         id: dummy_id,
@@ -1742,6 +1841,7 @@ impl LwBoneFile {
         let mut ibm_by_node_index = std::collections::HashMap::<u32, LwMatrix44>::new();
         for joint in skin.joints() {
             let ibm = LwMatrix44::read_options(&mut reader, binrw::Endian::Little, ()).unwrap();
+            let ibm = Self::restore_matrix44_from_gltf(ibm, coordinate_restore);
             let node_index = joint.index() as u32;
 
             // Handle dummies
@@ -1751,7 +1851,8 @@ impl LwBoneFile {
                     let dummy_idx = dummy_idx_to_bone_idx.get(&node_index).unwrap();
                     let transform = joint.transform();
                     let dummy_transform = LwMatrix44(Matrix4::from(transform.matrix()));
-                    dummies[*dummy_idx as usize].mat = dummy_transform;
+                    dummies[*dummy_idx as usize].mat =
+                        Self::restore_matrix44_from_gltf(dummy_transform, coordinate_restore);
                     continue; // Don't store IBM for dummies
                 }
             }
@@ -1776,15 +1877,18 @@ impl LwBoneFile {
         let bone_num = ibm_data.len();
 
         // === STEP 3: Calculate animation duration and frame count ===
-        let animation = animations.last().unwrap();
+        let animation = gltf.animations().last();
+        let has_animation = animation.is_some();
         let mut max_time: f32 = 0.0;
 
-        // First pass: determine animation duration from all channels
-        for channel in animation.channels() {
-            let sampler = channel.sampler();
-            let times = Self::read_keyframe_times(&sampler, buffers)?;
-            if let Some(&last_time) = times.last() {
-                max_time = max_time.max(last_time);
+        // First pass: determine animation duration from all channels.
+        if let Some(animation) = animation.as_ref() {
+            for channel in animation.channels() {
+                let sampler = channel.sampler();
+                let times = Self::read_keyframe_times(&sampler, buffers)?;
+                if let Some(&last_time) = times.last() {
+                    max_time = max_time.max(last_time);
+                }
             }
         }
 
@@ -1792,57 +1896,66 @@ impl LwBoneFile {
         // Frame 0 is at time 0, frame N is at time N/fps
         // So if max_time is 20.467 seconds at 30fps, we need frames 0..614 = 615 frames
         let frame_count = ((max_time * TARGET_FPS).round() as usize) + 1;
-        if frame_count <= 1 {
-            return Err(anyhow::anyhow!("Animation has zero or one frame"));
-        }
 
         // === STEP 4: Extract animation channels per bone ===
         let mut bone_anim_data: HashMap<u32, BoneAnimationData> = HashMap::new();
 
-        for channel in animation.channels() {
-            let target = channel.target();
-            let target_node = target.node();
-            let node_idx = target_node.index() as u32;
-            let property = target.property();
-            let sampler = channel.sampler();
+        if let Some(animation) = animation.as_ref() {
+            for channel in animation.channels() {
+                let target = channel.target();
+                let target_node = target.node();
+                let node_idx = target_node.index() as u32;
+                let property = target.property();
+                let sampler = channel.sampler();
 
-            // Skip nodes that aren't bones (e.g., mesh nodes)
-            let new_node_idx = match orig_bone_id_to_new_id.get(&node_idx) {
-                Some(idx) => *idx,
-                None => continue, // Not a bone, skip
-            };
+                // Skip nodes that aren't bones (e.g., mesh nodes)
+                let new_node_idx = match orig_bone_id_to_new_id.get(&node_idx) {
+                    Some(idx) => *idx,
+                    None => continue, // Not a bone, skip
+                };
 
-            // Read keyframe times
-            let times = Self::read_keyframe_times(&sampler, buffers)?;
+                // Read keyframe times
+                let times = Self::read_keyframe_times(&sampler, buffers)?;
 
-            // Get or create bone animation data
-            let bone_data =
-                bone_anim_data
-                    .entry(new_node_idx)
-                    .or_insert_with(|| BoneAnimationData {
-                        translation: None,
-                        rotation: None,
-                    });
+                // Get or create bone animation data
+                let bone_data =
+                    bone_anim_data
+                        .entry(new_node_idx)
+                        .or_insert_with(|| BoneAnimationData {
+                            translation: None,
+                            rotation: None,
+                        });
 
-            match property {
-                Property::Translation => {
-                    let channel_data = Self::read_vec3_keyframes(&sampler, buffers, &times)?;
-                    bone_data.translation = Some(channel_data);
-                }
-                Property::Rotation => {
-                    let channel_data = Self::read_quat_keyframes(&sampler, buffers, &times)?;
-                    bone_data.rotation = Some(channel_data);
-                }
-                Property::Scale => {
-                    // Log warning and skip - .lab format doesn't support scale
-                    println!(
-                        "Warning: Scale channel ignored for bone {} (node {})",
-                        new_node_idx, node_idx
-                    );
-                }
-                Property::MorphTargetWeights => {
-                    // Skip morph targets
-                    continue;
+                match property {
+                    Property::Translation => {
+                        let channel_data = Self::read_vec3_keyframes(
+                            &sampler,
+                            buffers,
+                            &times,
+                            coordinate_restore,
+                        )?;
+                        bone_data.translation = Some(channel_data);
+                    }
+                    Property::Rotation => {
+                        let channel_data = Self::read_quat_keyframes(
+                            &sampler,
+                            buffers,
+                            &times,
+                            coordinate_restore,
+                        )?;
+                        bone_data.rotation = Some(channel_data);
+                    }
+                    Property::Scale => {
+                        // Log warning and skip - .lab format doesn't support scale
+                        println!(
+                            "Warning: Scale channel ignored for bone {} (node {})",
+                            new_node_idx, node_idx
+                        );
+                    }
+                    Property::MorphTargetWeights => {
+                        // Skip morph targets
+                        continue;
+                    }
                 }
             }
         }
@@ -1865,7 +1978,10 @@ impl LwBoneFile {
                             let rest_pos = match node {
                                 Some(n) => {
                                     let (t, _, _) = n.transform().decomposed();
-                                    LwVector3(Vector3::new(t[0], t[1], t[2]))
+                                    Self::restore_vec3_from_gltf(
+                                        LwVector3(Vector3::new(t[0], t[1], t[2])),
+                                        coordinate_restore,
+                                    )
                                 }
                                 None => LwVector3(Vector3::new(0.0, 0.0, 0.0)),
                             };
@@ -1882,8 +1998,11 @@ impl LwBoneFile {
                             let rest_rot = match node {
                                 Some(n) => {
                                     let (_, r, _) = n.transform().decomposed();
-                                    LwQuaternion(
-                                        Quaternion::new(r[3], r[0], r[1], r[2]).normalize(),
+                                    Self::restore_quat_from_gltf(
+                                        LwQuaternion(
+                                            Quaternion::new(r[3], r[0], r[1], r[2]).normalize(),
+                                        ),
+                                        coordinate_restore,
                                     )
                                 }
                                 None => LwQuaternion(Quaternion::new(1.0, 0.0, 0.0, 0.0)),
@@ -1896,10 +2015,12 @@ impl LwBoneFile {
                 }
                 None => {
                     // Bone has no animation data - use rest pose
-                    println!(
-                        "Warning: No animation data for bone {}, using rest pose",
-                        bone.id
-                    );
+                    if has_animation {
+                        println!(
+                            "Warning: No animation data for bone {}, using rest pose",
+                            bone.id
+                        );
+                    }
                     let orig_idx = bone_id_to_orig_idx.get(&bone.id).unwrap_or(&bone.id);
                     let node = idx_to_node.get(orig_idx);
 
@@ -1907,8 +2028,16 @@ impl LwBoneFile {
                         Some(n) => {
                             let (t, r, _) = n.transform().decomposed();
                             (
-                                LwVector3(Vector3::new(t[0], t[1], t[2])),
-                                LwQuaternion(Quaternion::new(r[3], r[0], r[1], r[2]).normalize()),
+                                Self::restore_vec3_from_gltf(
+                                    LwVector3(Vector3::new(t[0], t[1], t[2])),
+                                    coordinate_restore,
+                                ),
+                                Self::restore_quat_from_gltf(
+                                    LwQuaternion(
+                                        Quaternion::new(r[3], r[0], r[1], r[2]).normalize(),
+                                    ),
+                                    coordinate_restore,
+                                ),
                             )
                         }
                         None => (
@@ -1945,6 +2074,8 @@ impl LwBoneFile {
             dummy_seq: dummies,
             key_seq: keyframe_vec,
             old_version: lab_old_version,
+            prefer_source_bytes: source_bytes.is_some(),
+            source_bytes,
         })
     }
 }
@@ -1952,6 +2083,51 @@ impl LwBoneFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_gltf_accepts_skinned_model_without_animation_channels() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("known_good")
+            .join("1.gltf");
+        let (original_doc, buffers, images) =
+            gltf::import(&fixture).expect("load known-good character glTF fixture");
+        let gltf_json = std::fs::read_to_string(&fixture).expect("read fixture glTF JSON");
+        let mut root: gltf::json::Root =
+            gltf::json::deserialize::from_str(&gltf_json).expect("deserialize fixture glTF");
+        root.animations.clear();
+        root.skins[0].extras = None;
+
+        let doc = gltf::Document::from_json(root).expect("create animationless glTF document");
+        let lab = LwBoneFile::from_gltf(&doc, &buffers, &images)
+            .expect("skinned external glTF without animations should import as rest pose");
+
+        assert_eq!(lab.header.frame_num, 1);
+        assert_eq!(lab.header.key_type, BONE_KEY_TYPE_QUAT);
+        let expected_bone_count = original_doc
+            .skins()
+            .next()
+            .unwrap()
+            .joints()
+            .filter(|joint| {
+                joint
+                    .extras()
+                    .as_ref()
+                    .map_or(true, |extras| !extras.get().contains("dummy"))
+            })
+            .count();
+        assert_eq!(lab.base_seq.len(), expected_bone_count);
+        assert!(lab.key_seq.iter().all(|key| {
+            key.pos_seq
+                .as_ref()
+                .is_some_and(|positions| positions.len() == 1)
+                && key
+                    .quat_seq
+                    .as_ref()
+                    .is_some_and(|rotations| rotations.len() == 1)
+        }));
+    }
 
     #[test]
     fn test_find_keyframe_indices_before_first() {

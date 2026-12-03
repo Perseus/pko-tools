@@ -5,12 +5,499 @@ use base64::Engine;
 use binrw::BinWrite;
 use pko_tools_lib::animation::character::LwBoneFile;
 use pko_tools_lib::animation::lab_loader::load_lab;
+use pko_tools_lib::character::mesh::CharacterMeshInfo;
 use pko_tools_lib::character::model::CharacterGeometricModel;
+use pko_tools_lib::character::Character;
+use pko_tools_lib::math::coord_transform::CoordTransform;
 use std::fs;
 use std::io::BufWriter;
 
 #[path = "common/mod.rs"]
 mod common;
+
+fn decode_inline_buffers(root: &gltf::json::Root) -> Vec<gltf::buffer::Data> {
+    root.buffers
+        .iter()
+        .filter_map(|buffer| buffer.uri.as_ref())
+        .filter_map(|uri| uri.strip_prefix("data:application/octet-stream;base64,"))
+        .map(|base64_data| {
+            gltf::buffer::Data(
+                base64::prelude::BASE64_STANDARD
+                    .decode(base64_data)
+                    .expect("Failed to decode embedded glTF buffer"),
+            )
+        })
+        .collect()
+}
+
+fn decode_inline_images(root: &gltf::json::Root) -> Vec<gltf::image::Data> {
+    root.images
+        .iter()
+        .filter_map(|image| image.uri.as_ref())
+        .filter_map(|uri| uri.strip_prefix("data:image/png;base64,"))
+        .map(|base64_data| {
+            let decoded = base64::prelude::BASE64_STANDARD
+                .decode(base64_data)
+                .expect("Failed to decode embedded glTF image");
+            let image = image::load_from_memory_with_format(&decoded, image::ImageFormat::Png)
+                .expect("Failed to decode embedded PNG")
+                .to_rgb8();
+            let (width, height) = image.dimensions();
+            gltf::image::Data {
+                pixels: image.into_raw(),
+                format: gltf::image::Format::R8G8B8,
+                width,
+                height,
+            }
+        })
+        .collect()
+}
+
+fn assert_binary_files_equal(
+    original_path: impl AsRef<std::path::Path>,
+    new_path: impl AsRef<std::path::Path>,
+) {
+    let original_bytes = fs::read(original_path.as_ref()).expect("Failed to read original bytes");
+    let new_bytes = fs::read(new_path.as_ref()).expect("Failed to read new bytes");
+
+    if original_bytes == new_bytes {
+        return;
+    }
+
+    let min_len = original_bytes.len().min(new_bytes.len());
+    let mut diff_count = original_bytes.len().abs_diff(new_bytes.len());
+    let mut first_diff = None;
+    for i in 0..min_len {
+        if original_bytes[i] != new_bytes[i] {
+            diff_count += 1;
+            first_diff.get_or_insert((i, original_bytes[i], new_bytes[i]));
+        }
+    }
+
+    if let Some((offset, original, new)) = first_diff {
+        panic!(
+            "files differ by {diff_count} bytes; first diff at 0x{offset:08X}: 0x{original:02X} != 0x{new:02X}"
+        );
+    }
+
+    panic!(
+        "files differ in length: original={} new={}",
+        original_bytes.len(),
+        new_bytes.len()
+    );
+}
+
+#[test]
+fn pko_mesh_metadata_survives_gltf_roundtrip() {
+    let test_dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/known_good");
+    let project_dir = test_dir.parent().unwrap();
+
+    let lab = load_lab(test_dir.join("0088.lab")).expect("Failed to parse original LAB");
+    let original_lgo = CharacterGeometricModel::from_file(test_dir.join("0088000000.lgo"))
+        .expect("Failed to parse original LGO");
+    let original_mesh = original_lgo
+        .mesh_info
+        .as_ref()
+        .expect("fixture LGO should contain mesh info");
+
+    let mut fields_to_aggregate = pko_tools_lib::character::GLTFFieldsToAggregate {
+        buffer: vec![],
+        buffer_view: vec![],
+        accessor: vec![],
+        image: vec![],
+        texture: vec![],
+        material: vec![],
+        sampler: vec![],
+        animation: vec![],
+        skin: vec![],
+        nodes: vec![],
+    };
+
+    let primitive = original_lgo
+        .get_gltf_mesh_primitive(project_dir, &mut fields_to_aggregate, None)
+        .expect("Failed to export mesh primitive");
+    assert!(
+        primitive
+            .extras
+            .as_ref()
+            .is_some_and(|extras| extras.get().contains("\"pko_mesh\"")),
+        "exported primitive should carry PKO mesh metadata for exact LGO reconstruction"
+    );
+
+    let gltf_root = gltf::json::Root {
+        accessors: fields_to_aggregate.accessor,
+        asset: gltf::json::Asset {
+            generator: Some("pko-tools".to_string()),
+            version: "2.0".to_string(),
+            ..Default::default()
+        },
+        buffers: fields_to_aggregate.buffer,
+        buffer_views: fields_to_aggregate.buffer_view,
+        images: fields_to_aggregate.image,
+        materials: fields_to_aggregate.material,
+        meshes: vec![gltf::json::Mesh {
+            name: Some("0088000000".to_string()),
+            primitives: vec![primitive],
+            weights: None,
+            extensions: None,
+            extras: None,
+        }],
+        nodes: vec![gltf::json::Node {
+            mesh: Some(gltf::json::Index::new(0)),
+            name: Some("0088000000".to_string()),
+            ..Default::default()
+        }],
+        samplers: fields_to_aggregate.sampler,
+        scene: Some(gltf::json::Index::new(0)),
+        scenes: vec![gltf::json::Scene {
+            nodes: vec![gltf::json::Index::new(0)],
+            name: Some("DefaultScene".to_string()),
+            extensions: None,
+            extras: None,
+        }],
+        textures: fields_to_aggregate.texture,
+        ..Default::default()
+    };
+
+    let gltf_json = serde_json::to_string(&gltf_root).expect("Failed to serialize glTF");
+    let gltf_doc =
+        gltf::json::deserialize::from_str(&gltf_json).expect("Failed to deserialize glTF");
+    let gltf_doc = gltf::Document::from_json(gltf_doc).expect("Failed to create glTF document");
+    let buffers = decode_inline_buffers(&gltf_root);
+    let imported_mesh =
+        CharacterMeshInfo::from_gltf_mesh(&gltf_doc, &buffers, &Vec::new(), &lab, 0)
+            .expect("Failed to import mesh from glTF");
+
+    assert_eq!(original_mesh.header.fvf, imported_mesh.header.fvf);
+    assert_eq!(original_mesh.header.pt_type, imported_mesh.header.pt_type);
+    assert_eq!(
+        original_mesh.header.bone_infl_factor,
+        imported_mesh.header.bone_infl_factor
+    );
+    for (original, imported) in original_mesh
+        .header
+        .rs_set
+        .iter()
+        .zip(imported_mesh.header.rs_set.iter())
+    {
+        assert_eq!(original.state, imported.state);
+        assert_eq!(original.value0, imported.value0);
+        assert_eq!(original.value1, imported.value1);
+    }
+    assert_eq!(original_mesh.bone_index_seq, imported_mesh.bone_index_seq);
+    assert_eq!(original_mesh.blend_seq.len(), imported_mesh.blend_seq.len());
+    for (original, imported) in original_mesh
+        .blend_seq
+        .iter()
+        .zip(imported_mesh.blend_seq.iter())
+    {
+        assert_eq!(original.indexd, imported.indexd);
+    }
+    assert_eq!(
+        original_mesh.subset_seq.len(),
+        imported_mesh.subset_seq.len()
+    );
+    for (original, imported) in original_mesh
+        .subset_seq
+        .iter()
+        .zip(imported_mesh.subset_seq.iter())
+    {
+        assert_eq!(original.primitive_num, imported.primitive_num);
+        assert_eq!(original.start_index, imported.start_index);
+        assert_eq!(original.vertex_num, imported.vertex_num);
+        assert_eq!(original.min_index, imported.min_index);
+    }
+    assert_eq!(
+        original_mesh.vertex_element_seq,
+        imported_mesh.vertex_element_seq
+    );
+}
+
+#[test]
+fn standard_y_up_mesh_import_restores_pko_coordinate_space() {
+    let test_dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/known_good");
+    let project_dir = test_dir.parent().unwrap();
+
+    let lab = load_lab(test_dir.join("0088.lab")).expect("Failed to parse original LAB");
+    let original_lgo = CharacterGeometricModel::from_file(test_dir.join("0088000000.lgo"))
+        .expect("Failed to parse original LGO");
+    let original_mesh = original_lgo
+        .mesh_info
+        .as_ref()
+        .expect("fixture LGO should contain mesh info");
+
+    let mut fields_to_aggregate = pko_tools_lib::character::GLTFFieldsToAggregate {
+        buffer: vec![],
+        buffer_view: vec![],
+        accessor: vec![],
+        image: vec![],
+        texture: vec![],
+        material: vec![],
+        sampler: vec![],
+        animation: vec![],
+        skin: vec![],
+        nodes: vec![],
+    };
+
+    let ct = CoordTransform::new();
+    let primitive = original_lgo
+        .get_gltf_mesh_primitive(project_dir, &mut fields_to_aggregate, Some(&ct))
+        .expect("Failed to export standard glTF mesh primitive");
+
+    let gltf_root = gltf::json::Root {
+        accessors: fields_to_aggregate.accessor,
+        asset: gltf::json::Asset {
+            generator: Some("pko-tools".to_string()),
+            version: "2.0".to_string(),
+            ..Default::default()
+        },
+        buffers: fields_to_aggregate.buffer,
+        buffer_views: fields_to_aggregate.buffer_view,
+        images: fields_to_aggregate.image,
+        materials: fields_to_aggregate.material,
+        meshes: vec![gltf::json::Mesh {
+            name: Some("0088000000".to_string()),
+            primitives: vec![primitive],
+            weights: None,
+            extensions: None,
+            extras: None,
+        }],
+        nodes: vec![gltf::json::Node {
+            mesh: Some(gltf::json::Index::new(0)),
+            name: Some("0088000000".to_string()),
+            ..Default::default()
+        }],
+        samplers: fields_to_aggregate.sampler,
+        scene: Some(gltf::json::Index::new(0)),
+        scenes: vec![gltf::json::Scene {
+            nodes: vec![gltf::json::Index::new(0)],
+            name: Some("DefaultScene".to_string()),
+            extensions: None,
+            extras: None,
+        }],
+        textures: fields_to_aggregate.texture,
+        ..Default::default()
+    };
+
+    let gltf_json = serde_json::to_string(&gltf_root).expect("Failed to serialize glTF");
+    let gltf_doc =
+        gltf::json::deserialize::from_str(&gltf_json).expect("Failed to deserialize glTF");
+    let gltf_doc = gltf::Document::from_json(gltf_doc).expect("Failed to create glTF document");
+    let buffers = decode_inline_buffers(&gltf_root);
+
+    let imported_mesh =
+        CharacterMeshInfo::from_gltf_mesh(&gltf_doc, &buffers, &Vec::new(), &lab, 0)
+            .expect("Failed to import standard glTF mesh");
+
+    assert_eq!(original_mesh.index_seq, imported_mesh.index_seq);
+    assert_eq!(
+        original_mesh.vertex_seq.len(),
+        imported_mesh.vertex_seq.len()
+    );
+    for (index, (original, imported)) in original_mesh
+        .vertex_seq
+        .iter()
+        .zip(imported_mesh.vertex_seq.iter())
+        .enumerate()
+    {
+        assert!(
+            (original.0.x - imported.0.x).abs() < 0.0001
+                && (original.0.y - imported.0.y).abs() < 0.0001
+                && (original.0.z - imported.0.z).abs() < 0.0001,
+            "vertex {index} differs after standard glTF import: original=({},{},{}) imported=({},{},{})",
+            original.0.x,
+            original.0.y,
+            original.0.z,
+            imported.0.x,
+            imported.0.y,
+            imported.0.z
+        );
+    }
+
+    assert_eq!(
+        original_mesh.normal_seq.len(),
+        imported_mesh.normal_seq.len()
+    );
+    for (index, (original, imported)) in original_mesh
+        .normal_seq
+        .iter()
+        .zip(imported_mesh.normal_seq.iter())
+        .enumerate()
+    {
+        assert!(
+            (original.0.x - imported.0.x).abs() < 0.0001
+                && (original.0.y - imported.0.y).abs() < 0.0001
+                && (original.0.z - imported.0.z).abs() < 0.0001,
+            "normal {index} differs after standard glTF import"
+        );
+    }
+}
+
+#[test]
+fn standard_y_up_lab_export_preserves_source_bytes_for_exact_roundtrip() {
+    let test_dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/known_good");
+    let lab_path = test_dir.join("0088.lab");
+    let original_lab = load_lab(&lab_path).expect("Failed to parse original LAB");
+
+    let mut fields_to_aggregate = pko_tools_lib::character::GLTFFieldsToAggregate {
+        buffer: vec![],
+        buffer_view: vec![],
+        accessor: vec![],
+        image: vec![],
+        texture: vec![],
+        material: vec![],
+        sampler: vec![],
+        animation: vec![],
+        skin: vec![],
+        nodes: vec![],
+    };
+
+    let ct = CoordTransform::new();
+    let (skin, nodes) =
+        original_lab.to_gltf_skin_and_nodes_multi(&mut fields_to_aggregate, 0, Some(&ct));
+    original_lab.to_gltf_animations_and_sampler(&mut fields_to_aggregate, Some(&ct));
+
+    let skin_extras = skin
+        .extras
+        .as_ref()
+        .expect("standard glTF export should include skin extras")
+        .get();
+    assert!(
+        skin_extras.contains("\"pko_coordinate_space\":\"gltf_y_up_from_pko_lh_z_up\""),
+        "standard glTF export should mark the coordinate transform"
+    );
+    assert!(
+        skin_extras.contains("\"pko_lab\""),
+        "standard glTF export should preserve original LAB source bytes"
+    );
+
+    fields_to_aggregate.skin.push(skin);
+    fields_to_aggregate.nodes.extend(nodes);
+
+    let gltf_root = gltf::json::Root {
+        accessors: fields_to_aggregate.accessor,
+        animations: fields_to_aggregate.animation,
+        asset: gltf::json::Asset {
+            generator: Some("pko-tools".to_string()),
+            version: "2.0".to_string(),
+            ..Default::default()
+        },
+        buffers: fields_to_aggregate.buffer,
+        buffer_views: fields_to_aggregate.buffer_view,
+        images: fields_to_aggregate.image,
+        materials: Vec::new(),
+        meshes: Vec::new(),
+        nodes: fields_to_aggregate.nodes,
+        samplers: fields_to_aggregate.sampler,
+        scene: Some(gltf::json::Index::new(0)),
+        scenes: vec![gltf::json::Scene {
+            nodes: vec![gltf::json::Index::new(0)],
+            name: Some("DefaultScene".to_string()),
+            extensions: None,
+            extras: None,
+        }],
+        skins: fields_to_aggregate.skin,
+        textures: Vec::new(),
+        ..Default::default()
+    };
+
+    let gltf_json = serde_json::to_string(&gltf_root).expect("Failed to serialize glTF");
+    let gltf_doc =
+        gltf::json::deserialize::from_str(&gltf_json).expect("Failed to deserialize glTF");
+    let gltf_doc = gltf::Document::from_json(gltf_doc).expect("Failed to create glTF document");
+    let buffers = decode_inline_buffers(&gltf_root);
+    let imported_lab =
+        LwBoneFile::from_gltf(&gltf_doc, &buffers, &Vec::new()).expect("Failed to import LAB");
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pko_standard_y_up_lab_roundtrip_{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
+    let new_lab_path = temp_dir.join("0088.lab");
+    let new_lab_file = fs::File::create(&new_lab_path).expect("Failed to create new LAB");
+    let mut lab_writer = BufWriter::new(new_lab_file);
+    imported_lab
+        .write_options(&mut lab_writer, binrw::Endian::Little, ())
+        .expect("Failed to write imported LAB");
+    drop(lab_writer);
+
+    assert_binary_files_equal(&lab_path, &new_lab_path);
+
+    fs::remove_dir_all(&temp_dir).ok();
+}
+
+#[test]
+fn standard_y_up_character_import_writes_byte_identical_lab_and_lgo() {
+    let test_dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/known_good");
+    let project_dir = test_dir.parent().unwrap();
+    let lab_path = test_dir.join("0088.lab");
+    let lgo_path = test_dir.join("0088000000.lgo");
+    let ct = CoordTransform::new();
+
+    let gltf_json = pko_tools_lib::character::build_character_gltf_json_from_files(
+        &lab_path,
+        &[lgo_path.clone()],
+        project_dir,
+        Some(&ct),
+    )
+    .expect("Failed to export standard Y-up character glTF");
+    assert!(
+        gltf_json.contains("\"pko_coordinate_space\":\"gltf_y_up_from_pko_lh_z_up\""),
+        "standard Y-up export should mark PKO coordinate conversion for import"
+    );
+
+    let gltf_root: gltf::json::Root =
+        serde_json::from_str(&gltf_json).expect("Failed to deserialize glTF root");
+    let gltf_doc =
+        gltf::json::deserialize::from_str(&gltf_json).expect("Failed to deserialize glTF document");
+    let gltf_doc = gltf::Document::from_json(gltf_doc).expect("Failed to create glTF document");
+    let buffers = decode_inline_buffers(&gltf_root);
+    let images = decode_inline_images(&gltf_root);
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pko_standard_y_up_character_import_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time should be after unix epoch")
+            .as_nanos()
+    ));
+    let import_dir = temp_dir.join("import");
+
+    let import_result =
+        Character::import_gltf_with_char_id_to_dir(gltf_doc, buffers, images, 88, &import_dir)
+            .expect("Failed to import standard Y-up glTF to PKO files");
+
+    assert_eq!(import_result.mesh_count, 1);
+    assert_eq!(
+        import_result
+            .animation_file
+            .file_name()
+            .and_then(|file_name| file_name.to_str()),
+        Some("0088.lab")
+    );
+    assert_eq!(
+        import_result
+            .mesh_files
+            .first()
+            .and_then(|path| path.file_name())
+            .and_then(|file_name| file_name.to_str()),
+        Some("0088000000.lgo")
+    );
+    assert!(
+        import_result.mesh_files[0].starts_with(import_dir.join("model").join("character")),
+        "character LGO output should mirror the PKO client model/character directory"
+    );
+    assert_binary_files_equal(&lab_path, &import_result.animation_file);
+    assert_binary_files_equal(&lgo_path, &import_result.mesh_files[0]);
+
+    fs::remove_dir_all(&temp_dir).ok();
+}
 
 /// Test round-trip conversion for model 088 LAB file
 /// 1. Load 0088.lab (original file)
@@ -23,7 +510,6 @@ mod common;
 ///   so non-normalized quaternions in original files will be normalized after round-trip
 /// - Padding bytes in name buffers are zeroed (original files may have garbage data)
 #[test]
-#[ignore = "fails with current glTF round-trip output"]
 fn roundtrip_088_lab() {
     println!("\n🔄 Round-trip test for model 088 LAB file (0088.lab)");
 
@@ -57,16 +543,9 @@ fn roundtrip_088_lab() {
         skin: vec![],
         nodes: vec![],
     };
-    let (skin, mut nodes) = original_lab.to_gltf_skin_and_nodes(&mut fields_to_aggregate);
+    let (skin, nodes) =
+        original_lab.to_gltf_skin_and_nodes_multi(&mut fields_to_aggregate, 0, None);
     original_lab.to_gltf_animations_and_sampler(&mut fields_to_aggregate, None);
-
-    // Remove the "CharacterSkinnedMesh" node that to_gltf_skin_and_nodes adds at the end
-    // since we're only testing LAB (skeleton) without mesh data
-    if let Some(last_node) = nodes.last() {
-        if last_node.name.as_deref() == Some("CharacterSkinnedMesh") {
-            nodes.pop();
-        }
-    }
 
     // Create glTF document
     let gltf_root = gltf::json::Root {
@@ -313,8 +792,8 @@ fn roundtrip_088_lab() {
                 // Note: We allow larger tolerance because glTF normalizes quaternions
                 // The original PKO format may have non-unit quaternions
                 // We check that the rotation direction is preserved by comparing both q and -q
-                assert!(min_diff < 0.2, 
-                    "Rotation differs significantly for bone {} frame {} by {} (orig: [{}, {}, {}, {}], new: [{}, {}, {}, {}])", 
+                assert!(min_diff < 0.2,
+                    "Rotation differs significantly for bone {} frame {} by {} (orig: [{}, {}, {}, {}], new: [{}, {}, {}, {}])",
                     i, f, min_diff,
                     orig_q.0.s, orig_q.0.v.x, orig_q.0.v.y, orig_q.0.v.z,
                     new_q.0.s, new_q.0.v.x, new_q.0.v.y, new_q.0.v.z);
@@ -336,13 +815,8 @@ fn roundtrip_088_lab() {
 /// 1. Load 0088.lab and 0088000000.lgo (original files)
 /// 2. Export to glTF (combined)
 /// 3. Import glTF back to LAB+LGO (new files)
-/// 4. Compare original vs new semantically
-///
-/// Known limitations:
-/// - Floating point precision may differ slightly
-/// - Some hardcoded values in from_gltf may not match original exactly
+/// 4. Compare original vs new semantically and byte-for-byte
 #[test]
-#[ignore = "fails with current glTF round-trip output"]
 fn roundtrip_088_lgo() {
     println!("\n🔄 Round-trip test for model 088 LGO file (0088000000.lgo)");
 
@@ -435,7 +909,7 @@ fn roundtrip_088_lgo() {
             primitives: vec![primitive],
             weights: None,
             extensions: None,
-            extras: None,
+            extras: original_lgo.pko_metadata_extras(),
         }],
         nodes: fields_to_aggregate.nodes,
         samplers: fields_to_aggregate.sampler,
@@ -1350,5 +1824,9 @@ fn roundtrip_088_lgo() {
     }
 
     println!("\n✅ ROUND-TRIP TEST PASSED!");
-    println!("  LGO file is semantically identical after round-trip conversion.");
+    println!("  LAB/LGO files are semantically identical after round-trip conversion.");
+    assert_binary_files_equal(&lab_path, &new_lab_path);
+    println!("  LAB file is byte-for-byte identical after round-trip conversion.");
+    assert_binary_files_equal(&lgo_path, &new_lgo_path);
+    println!("  LGO file is byte-for-byte identical after round-trip conversion.");
 }

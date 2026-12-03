@@ -10,7 +10,7 @@ use crate::{
     d3d::{D3DPrimitiveType, D3DVertexElement9},
     item::model::decode_pko_texture,
     map::scene_model::decode_dds_with_alpha,
-    math::{self, coord_transform::CoordTransform, LwVector2, LwVector3},
+    math::{coord_transform::CoordTransform, LwVector2, LwVector3},
     text_encoding::decode_gbk_text,
 };
 use ::gltf::{
@@ -28,19 +28,20 @@ use ::gltf::{
 };
 use base64::{prelude::BASE64_STANDARD, Engine};
 use binrw::BinWrite;
-use serde::Serialize;
-use serde_json::json;
-
-fn read_f32_le(r: &mut impl std::io::Read) -> std::io::Result<f32> {
-    let mut buf = [0u8; 4];
-    r.read_exact(&mut buf)?;
-    Ok(f32::from_le_bytes(buf))
-}
+use cgmath::{Vector2, Vector3};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, value::RawValue};
 
 fn read_u16_le(r: &mut impl std::io::Read) -> std::io::Result<u16> {
     let mut buf = [0u8; 2];
     r.read_exact(&mut buf)?;
     Ok(u16::from_le_bytes(buf))
+}
+
+fn read_u8_le(r: &mut impl std::io::Read) -> std::io::Result<u8> {
+    let mut buf = [0u8; 1];
+    r.read_exact(&mut buf)?;
+    Ok(buf[0])
 }
 
 fn read_u32_le(r: &mut impl std::io::Read) -> std::io::Result<u32> {
@@ -49,10 +50,93 @@ fn read_u32_le(r: &mut impl std::io::Read) -> std::io::Result<u32> {
     Ok(u32::from_le_bytes(buf))
 }
 
+fn read_primitive_indices(
+    primitive: &::gltf::Primitive<'_>,
+    buffers: &[::gltf::buffer::Data],
+    vertex_count: usize,
+    coordinate_restore: Option<&CoordTransform>,
+) -> anyhow::Result<Vec<u32>> {
+    let mut index_seq = if let Some(gltf_vi_accessor) = primitive.indices() {
+        let gltf_vi_view = gltf_vi_accessor
+            .view()
+            .ok_or_else(|| anyhow::anyhow!("glTF index accessor has no buffer view"))?;
+        let gltf_vi_buffer = gltf_vi_view.buffer();
+        let gltf_vi_data_idx = gltf_vi_accessor.offset() + gltf_vi_view.offset();
+        let gltf_vi_data = buffers
+            .get(gltf_vi_buffer.index())
+            .ok_or_else(|| anyhow::anyhow!("glTF index buffer {} missing", gltf_vi_buffer.index()))?
+            .0
+            .as_slice();
+        let gltf_vi_data_as_slice = gltf_vi_data.get(gltf_vi_data_idx..).ok_or_else(|| {
+            anyhow::anyhow!(
+                "glTF index accessor starts at byte {}, past buffer length {}",
+                gltf_vi_data_idx,
+                gltf_vi_data.len()
+            )
+        })?;
+        let mut vi_reader = std::io::Cursor::new(gltf_vi_data_as_slice);
+        let mut indices = Vec::with_capacity(gltf_vi_accessor.count());
+
+        match gltf_vi_accessor.data_type() {
+            gltf::accessor::DataType::U8 => {
+                for _ in 0..gltf_vi_accessor.count() {
+                    indices.push(read_u8_le(&mut vi_reader)? as u32);
+                }
+            }
+            gltf::accessor::DataType::U16 => {
+                for _ in 0..gltf_vi_accessor.count() {
+                    indices.push(read_u16_le(&mut vi_reader)? as u32);
+                }
+            }
+            gltf::accessor::DataType::U32 => {
+                for _ in 0..gltf_vi_accessor.count() {
+                    indices.push(read_u32_le(&mut vi_reader)?);
+                }
+            }
+            _ => {
+                return Err(anyhow::anyhow!(
+                    "Unsupported index data type: {:?}",
+                    gltf_vi_accessor.data_type()
+                ));
+            }
+        }
+
+        indices
+    } else {
+        if primitive.mode() != ::gltf::mesh::Mode::Triangles {
+            anyhow::bail!(
+                "Non-indexed glTF primitive mode {:?} is not supported for character import",
+                primitive.mode()
+            );
+        }
+        if vertex_count % 3 != 0 {
+            anyhow::bail!(
+                "Non-indexed glTF triangle primitive has {} vertices, which is not divisible by 3",
+                vertex_count
+            );
+        }
+        (0..vertex_count as u32).collect()
+    };
+
+    if let Some(ct) = coordinate_restore {
+        ct.reverse_indices(&mut index_seq);
+    }
+
+    Ok(index_seq)
+}
+
 fn decode_texture_stem(bytes: &[u8]) -> String {
     let end = bytes
         .iter()
         .position(|&byte| byte == b'\0' || byte == b'.')
+        .unwrap_or(bytes.len());
+    decode_gbk_text(&bytes[..end]).trim().to_string()
+}
+
+fn decode_texture_file_name(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == b'\0')
         .unwrap_or(bytes.len());
     decode_gbk_text(&bytes[..end]).trim().to_string()
 }
@@ -108,6 +192,112 @@ pub struct CharacterMeshSubsetInfo {
     pub start_index: u32,
     pub vertex_num: u32,
     pub min_index: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PkoMeshPrimitiveExtras {
+    pko_mesh: PkoMeshMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pko_coordinate_space: Option<String>,
+}
+
+const PKO_COORDINATE_SPACE_GLTF_Y_UP: &str = "gltf_y_up_from_pko_lh_z_up";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PkoMeshMetadata {
+    header: PkoMeshHeaderMetadata,
+    bone_index_seq: Vec<u32>,
+    blend_indexd_seq: Vec<u32>,
+    subset_seq: Vec<PkoMeshSubsetMetadata>,
+    vertex_element_seq: Vec<PkoVertexElementMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PkoMeshHeaderMetadata {
+    fvf: u32,
+    pt_type: u32,
+    bone_infl_factor: u32,
+    rs_set: [RenderStateAtom; LW_MESH_RS_NUM],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PkoMeshSubsetMetadata {
+    primitive_num: u32,
+    start_index: u32,
+    vertex_num: u32,
+    min_index: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PkoVertexElementMetadata {
+    stream: u16,
+    offset: u16,
+    #[serde(rename = "type")]
+    element_type: u8,
+    method: u8,
+    usage: u8,
+    usage_index: u8,
+}
+
+impl From<&CharacterMeshInfo> for PkoMeshMetadata {
+    fn from(mesh: &CharacterMeshInfo) -> Self {
+        Self {
+            header: PkoMeshHeaderMetadata {
+                fvf: mesh.header.fvf,
+                pt_type: mesh.header.pt_type as u32,
+                bone_infl_factor: mesh.header.bone_infl_factor,
+                rs_set: mesh.header.rs_set,
+            },
+            bone_index_seq: mesh.bone_index_seq.clone(),
+            blend_indexd_seq: mesh.blend_seq.iter().map(|blend| blend.indexd).collect(),
+            subset_seq: mesh
+                .subset_seq
+                .iter()
+                .map(|subset| PkoMeshSubsetMetadata {
+                    primitive_num: subset.primitive_num,
+                    start_index: subset.start_index,
+                    vertex_num: subset.vertex_num,
+                    min_index: subset.min_index,
+                })
+                .collect(),
+            vertex_element_seq: mesh
+                .vertex_element_seq
+                .iter()
+                .map(|element| PkoVertexElementMetadata {
+                    stream: element.stream,
+                    offset: element.offset,
+                    element_type: element._type,
+                    method: element.method,
+                    usage: element.usage,
+                    usage_index: element.usage_index,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<&PkoMeshSubsetMetadata> for CharacterMeshSubsetInfo {
+    fn from(subset: &PkoMeshSubsetMetadata) -> Self {
+        Self {
+            primitive_num: subset.primitive_num,
+            start_index: subset.start_index,
+            vertex_num: subset.vertex_num,
+            min_index: subset.min_index,
+        }
+    }
+}
+
+impl From<&PkoVertexElementMetadata> for D3DVertexElement9 {
+    fn from(element: &PkoVertexElementMetadata) -> Self {
+        Self {
+            stream: element.stream,
+            offset: element.offset,
+            _type: element.element_type,
+            method: element.method,
+            usage: element.usage,
+            usage_index: element.usage_index,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, BinWrite)]
@@ -253,6 +443,170 @@ impl BinWrite for CharacterMeshInfo {
 }
 
 impl CharacterMeshInfo {
+    fn read_primitive_vertex_streams(
+        &mut self,
+        primitive: &gltf::Primitive<'_>,
+        buffers: &[gltf::buffer::Data],
+        coordinate_restore: Option<&CoordTransform>,
+        joint_seq_u16: &mut Vec<[u16; 4]>,
+        weight_seq: &mut Vec<[f32; 4]>,
+    ) -> anyhow::Result<()> {
+        let reader = primitive.reader(|buffer| {
+            buffers
+                .get(buffer.index())
+                .map(|buffer_data| buffer_data.0.as_slice())
+        });
+
+        let positions = reader
+            .read_positions()
+            .ok_or_else(|| anyhow::anyhow!("glTF primitive has no POSITION attribute"))?;
+        for position in positions {
+            self.vertex_seq.push(Self::restore_position_from_gltf(
+                LwVector3(Vector3::new(position[0], position[1], position[2])),
+                coordinate_restore,
+            ));
+        }
+
+        if let Some(normals) = reader.read_normals() {
+            for normal in normals {
+                self.normal_seq.push(Self::restore_normal_from_gltf(
+                    LwVector3(Vector3::new(normal[0], normal[1], normal[2])),
+                    coordinate_restore,
+                ));
+            }
+        }
+
+        if let Some(colors) = reader.read_colors(0) {
+            for [r, g, b, a] in colors.into_rgba_f32() {
+                let packed = ((r * 255.0).round() as u32)
+                    | (((g * 255.0).round() as u32) << 8)
+                    | (((b * 255.0).round() as u32) << 16)
+                    | (((a * 255.0).round() as u32) << 24);
+                self.vercol_seq.push(packed);
+            }
+        }
+
+        if let Some(joints) = reader.read_joints(0) {
+            joint_seq_u16.extend(joints.into_u16());
+        }
+
+        if let Some(weights) = reader.read_weights(0) {
+            weight_seq.extend(weights.into_f32());
+        }
+
+        if let Some(texcoords) = reader.read_tex_coords(0) {
+            self.texcoord_seq[0] = texcoords
+                .into_f32()
+                .map(|uv| LwVector2(Vector2::new(uv[0], uv[1])))
+                .collect();
+        }
+
+        Ok(())
+    }
+
+    fn pko_metadata_extras(&self, ct: Option<&CoordTransform>) -> Option<Box<RawValue>> {
+        let extras = PkoMeshPrimitiveExtras {
+            pko_mesh: PkoMeshMetadata::from(self),
+            pko_coordinate_space: ct.map(|_| PKO_COORDINATE_SPACE_GLTF_Y_UP.to_string()),
+        };
+        serde_json::to_string(&extras)
+            .ok()
+            .and_then(|json| RawValue::from_string(json).ok())
+    }
+
+    fn pko_metadata_from_primitive(primitive: &gltf::Primitive<'_>) -> Option<PkoMeshMetadata> {
+        primitive
+            .extras()
+            .as_ref()
+            .and_then(|extras| serde_json::from_str::<PkoMeshPrimitiveExtras>(extras.get()).ok())
+            .map(|extras| extras.pko_mesh)
+    }
+
+    fn primitive_needs_pko_coordinate_restore(primitive: &gltf::Primitive<'_>) -> bool {
+        let parsed = primitive
+            .extras()
+            .as_ref()
+            .and_then(|extras| serde_json::from_str::<PkoMeshPrimitiveExtras>(extras.get()).ok());
+
+        match parsed {
+            Some(extras) => {
+                extras.pko_coordinate_space.as_deref() == Some(PKO_COORDINATE_SPACE_GLTF_Y_UP)
+            }
+            None => true,
+        }
+    }
+
+    fn restore_position_from_gltf(value: LwVector3, ct: Option<&CoordTransform>) -> LwVector3 {
+        if let Some(ct) = ct {
+            let [x, y, z] = ct.position(value.to_slice());
+            LwVector3(Vector3::new(x, y, z))
+        } else {
+            value
+        }
+    }
+
+    fn restore_normal_from_gltf(value: LwVector3, ct: Option<&CoordTransform>) -> LwVector3 {
+        if let Some(ct) = ct {
+            let [x, y, z] = ct.normal(value.to_slice());
+            LwVector3(Vector3::new(x, y, z))
+        } else {
+            value
+        }
+    }
+
+    fn pko_bone_index_seq(
+        referenced_lab_bones: &[u32],
+        metadata: Option<&PkoMeshMetadata>,
+    ) -> Vec<u32> {
+        if let Some(metadata) = metadata {
+            if !metadata.bone_index_seq.is_empty() {
+                return metadata.bone_index_seq.clone();
+            }
+        }
+
+        referenced_lab_bones.to_vec()
+    }
+
+    fn apply_pko_metadata(&mut self, metadata: Option<&PkoMeshMetadata>) {
+        let Some(metadata) = metadata else {
+            return;
+        };
+
+        self.header.fvf = metadata.header.fvf;
+        self.header.pt_type =
+            D3DPrimitiveType::try_from(metadata.header.pt_type).unwrap_or(self.header.pt_type);
+        self.header.bone_infl_factor = metadata.header.bone_infl_factor;
+        self.header.rs_set = metadata.header.rs_set;
+
+        if !metadata.subset_seq.is_empty() {
+            self.subset_seq = metadata
+                .subset_seq
+                .iter()
+                .map(CharacterMeshSubsetInfo::from)
+                .collect();
+            self.header.subset_num = self.subset_seq.len() as u32;
+        }
+
+        if !metadata.vertex_element_seq.is_empty() {
+            self.vertex_element_seq = metadata
+                .vertex_element_seq
+                .iter()
+                .map(D3DVertexElement9::from)
+                .collect();
+            self.header.vertex_element_num = self.vertex_element_seq.len() as u32;
+        }
+
+        if metadata.blend_indexd_seq.len() == self.blend_seq.len() {
+            for (blend, &indexd) in self.blend_seq.iter_mut().zip(&metadata.blend_indexd_seq) {
+                blend.indexd = indexd;
+            }
+        }
+
+        self.header.vertex_num = self.vertex_seq.len() as u32;
+        self.header.index_num = self.index_seq.len() as u32;
+        self.header.bone_index_num = self.bone_index_seq.len() as u32;
+    }
+
     pub fn get_vertex_position_accessor(
         &self,
         fields_to_aggregate: &mut GLTFFieldsToAggregate,
@@ -809,6 +1163,7 @@ impl CharacterMeshInfo {
         let material_seq = &materials.as_ref().unwrap()[0];
         let texture_info = &material_seq.tex_seq[0];
         let file_name = decode_texture_stem(&texture_info.file_name);
+        let source_file_name = decode_texture_file_name(&texture_info.file_name);
 
         let texture_dirs = ["texture/character", "texture"];
         let texture_exts = ["bmp", "tga", "dds", "png", "jpg"];
@@ -838,12 +1193,26 @@ impl CharacterMeshInfo {
                     .write_to(&mut Cursor::new(&mut png_data), image::ImageFormat::Png)
                     .is_ok()
                 {
-                    image_as_png = Some(png_data);
+                    let texture_source_name = if source_file_name.is_empty() {
+                        candidate
+                            .file_name()
+                            .map(|file_name| file_name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| format!("{file_name}.{ext}"))
+                    } else {
+                        source_file_name.clone()
+                    };
+                    image_as_png = Some((
+                        png_data,
+                        CharMaterialTextureInfo::pko_texture_source_extras(
+                            &texture_source_name,
+                            &raw_bytes,
+                        ),
+                    ));
                     break 'search;
                 }
             }
         }
-        let base_color_texture = image_as_png.map(|image_as_png| {
+        let base_color_texture = image_as_png.map(|(image_as_png, texture_source_extras)| {
             let image_as_data_uri = format!(
                 "data:image/png;base64,{}",
                 BASE64_STANDARD.encode(&image_as_png)
@@ -854,7 +1223,7 @@ impl CharacterMeshInfo {
                 buffer_view: None,
                 extensions: None,
                 mime_type: Some(MimeType("image/png".to_string())),
-                extras: None,
+                extras: texture_source_extras,
                 uri: Some(image_as_data_uri),
             };
 
@@ -915,6 +1284,7 @@ impl CharacterMeshInfo {
                 extras: None,
             },
             emissive_factor: EmissiveFactor([emi.r, emi.g, emi.b]),
+            extras: material_seq.pko_metadata_extras(),
             ..Default::default()
         };
 
@@ -994,7 +1364,7 @@ impl CharacterMeshInfo {
         gltf::json::mesh::Primitive {
             attributes,
             extensions: None,
-            extras: None,
+            extras: self.pko_metadata_extras(ct),
             indices: Some(Index::new(vertex_indices_accessor_index as u32)),
             material: Some(Index::new(material_index as u32)),
             mode: Checked::Valid(mode),
@@ -1064,8 +1434,8 @@ impl CharacterMeshInfo {
     pub fn from_gltf(
         doc: &gltf::Document,
         buffers: &Vec<gltf::buffer::Data>,
-        images: &Vec<gltf::image::Data>,
-        bone_file: &crate::animation::character::LwBoneFile,
+        _images: &Vec<gltf::image::Data>,
+        _bone_file: &crate::animation::character::LwBoneFile,
     ) -> anyhow::Result<Self> {
         let mut mesh = CharacterMeshInfo {
             blend_seq: vec![],
@@ -1086,149 +1456,33 @@ impl CharacterMeshInfo {
 
         let mut joint_seq_u16: Vec<[u16; 4]> = vec![]; // LAB bone positions from glTF JOINTS_0
         let mut weight_seq: Vec<[f32; 4]> = vec![];
+        let mut pko_metadata: Option<PkoMeshMetadata> = None;
 
         for gltf_mesh in doc.meshes() {
             for primitive in gltf_mesh.primitives() {
-                for (semantic, accessor) in primitive.attributes() {
-                    match semantic {
-                        gltf::Semantic::Positions => {
-                            let view = accessor.view().unwrap();
-                            let buffer = view.buffer();
-                            let data_idx = accessor.offset() + view.offset();
-                            let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                            let data_as_slice = &data[data_idx..];
-
-                            let mut reader = std::io::Cursor::new(data_as_slice);
-                            for _ in 0..accessor.count() {
-                                let vertex = LwVector3::read_from(&mut reader)?;
-                                mesh.vertex_seq.push(vertex);
-                            }
-                        }
-
-                        gltf::Semantic::Normals => {
-                            let view = accessor.view().unwrap();
-                            let buffer = view.buffer();
-                            let data_idx = accessor.offset() + view.offset();
-                            let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                            let data_as_slice = &data[data_idx..];
-
-                            let mut reader = std::io::Cursor::new(data_as_slice);
-                            for _ in 0..accessor.count() {
-                                let vertex_normal = LwVector3::read_from(&mut reader)?;
-                                mesh.normal_seq.push(vertex_normal);
-                            }
-                        }
-
-                        gltf::Semantic::Colors(_) => {
-                            let view = accessor.view().unwrap();
-                            let buffer = view.buffer();
-                            let data_idx = accessor.offset() + view.offset();
-                            let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                            let data_as_slice = &data[data_idx..];
-                            let mut reader = std::io::Cursor::new(data_as_slice);
-                            for _ in 0..accessor.count() {
-                                let r = read_f32_le(&mut reader)?;
-                                let g = read_f32_le(&mut reader)?;
-                                let b = read_f32_le(&mut reader)?;
-                                let a = read_f32_le(&mut reader)?;
-                                let packed = ((r * 255.0) as u32)
-                                    | (((g * 255.0) as u32) << 8)
-                                    | (((b * 255.0) as u32) << 16)
-                                    | (((a * 255.0) as u32) << 24);
-                                mesh.vercol_seq.push(packed);
-                            }
-                        }
-
-                        gltf::Semantic::Joints(_) => {
-                            let view = accessor.view().unwrap();
-                            let buffer = view.buffer();
-                            let data_idx = accessor.offset() + view.offset();
-                            let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                            let data_as_slice = &data[data_idx..];
-
-                            let mut reader = std::io::Cursor::new(data_as_slice);
-                            for _ in 0..accessor.count() {
-                                // Export writes u16 LAB bone positions (2 bytes each), so read 4 u16 values
-                                let mut joints_u16 = [0u16; 4];
-                                joints_u16.iter_mut().for_each(|j| {
-                                    *j = read_u16_le(&mut reader).unwrap();
-                                });
-                                // These are LAB bone array positions - we'll convert them to bone_index_seq indices later
-                                joint_seq_u16.push(joints_u16);
-                            }
-                        }
-
-                        gltf::Semantic::Weights(_) => {
-                            let view = accessor.view().unwrap();
-                            let buffer = view.buffer();
-                            let data_idx = accessor.offset() + view.offset();
-                            let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                            let data_as_slice = &data[data_idx..];
-
-                            let mut reader = std::io::Cursor::new(data_as_slice);
-                            for _ in 0..accessor.count() {
-                                let mut weights = [0.0; 4];
-                                weights.iter_mut().for_each(|w| {
-                                    *w = read_f32_le(&mut reader).unwrap();
-                                });
-                                weight_seq.push(weights);
-                            }
-                        }
-
-                        gltf::Semantic::TexCoords(_) => {
-                            let view = accessor.view().unwrap();
-                            let buffer = view.buffer();
-                            let data_idx = accessor.offset() + view.offset();
-                            let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                            let data_as_slice = &data[data_idx..];
-                            let mut reader = std::io::Cursor::new(data_as_slice);
-
-                            let mut texcoords: Vec<LwVector2> = vec![];
-
-                            for _ in 0..accessor.count() {
-                                texcoords.push(LwVector2::read_from(&mut reader).unwrap());
-                            }
-
-                            // only supporting one texcoord vec for now
-                            // TODO: support upto 4
-                            mesh.texcoord_seq[0] = texcoords;
-                        }
-
-                        _ => return Err(anyhow::anyhow!("Unsupported semantic: {:?}", semantic)),
-                    };
+                if pko_metadata.is_none() {
+                    pko_metadata = Self::pko_metadata_from_primitive(&primitive);
                 }
+                let coordinate_restore = Self::primitive_needs_pko_coordinate_restore(&primitive)
+                    .then(CoordTransform::new);
+                let coordinate_restore = coordinate_restore.as_ref();
 
-                let gltf_vi_accessor = primitive.indices().unwrap();
-                let gltf_vi_view = gltf_vi_accessor.view().unwrap();
-                let gltf_vi_buffer = gltf_vi_view.buffer();
-                let gltf_vi_data_idx = gltf_vi_accessor.offset() + gltf_vi_view.offset();
-                let gltf_vi_data = buffers.get(gltf_vi_buffer.index()).unwrap().0.as_slice();
-                let gltf_vi_data_as_slice = &gltf_vi_data[gltf_vi_data_idx..];
-                let mut vi_reader = std::io::Cursor::new(gltf_vi_data_as_slice);
+                let vertex_start = mesh.vertex_seq.len();
+                mesh.read_primitive_vertex_streams(
+                    &primitive,
+                    buffers,
+                    coordinate_restore,
+                    &mut joint_seq_u16,
+                    &mut weight_seq,
+                )?;
+                let primitive_vertex_count = mesh.vertex_seq.len() - vertex_start;
 
-                let mut index_seq: Vec<u32> = vec![];
-
-                // Read indices based on accessor component type
-                match gltf_vi_accessor.data_type() {
-                    gltf::accessor::DataType::U16 => {
-                        for _ in 0..gltf_vi_accessor.count() {
-                            index_seq.push(read_u16_le(&mut vi_reader).unwrap() as u32);
-                        }
-                    }
-                    gltf::accessor::DataType::U32 => {
-                        for _ in 0..gltf_vi_accessor.count() {
-                            index_seq.push(read_u32_le(&mut vi_reader).unwrap());
-                        }
-                    }
-                    _ => {
-                        return Err(anyhow::anyhow!(
-                            "Unsupported index data type: {:?}",
-                            gltf_vi_accessor.data_type()
-                        ));
-                    }
-                }
-
-                mesh.index_seq = index_seq;
+                mesh.index_seq = read_primitive_indices(
+                    &primitive,
+                    buffers,
+                    primitive_vertex_count,
+                    coordinate_restore,
+                )?;
             }
         }
 
@@ -1255,8 +1509,9 @@ impl CharacterMeshInfo {
             }
         }
 
-        // Step 2: bone_index_seq is already built in the order bones first appear
-        let bone_index_seq = lab_bones_in_order;
+        // Step 2: Prefer the original PKO bone order from extras when this glTF
+        // came from a PKO export; otherwise fall back to first-reference order.
+        let bone_index_seq = Self::pko_bone_index_seq(&lab_bones_in_order, pko_metadata.as_ref());
 
         // Build reverse mapping: LAB bone position -> bone_index_seq index
         let mut lab_bone_pos_to_bone_seq_idx = HashMap::<u32, u32>::new();
@@ -1406,6 +1661,7 @@ impl CharacterMeshInfo {
 
         mesh.vertex_element_seq = vertex_elements;
         mesh.header.vertex_element_num = mesh.vertex_element_seq.len() as u32;
+        mesh.apply_pko_metadata(pko_metadata.as_ref());
 
         Ok(mesh)
     }
@@ -1462,141 +1718,25 @@ impl CharacterMeshInfo {
                 primitive_index
             )
         })?;
+        let pko_metadata = Self::pko_metadata_from_primitive(&primitive);
+        let coordinate_restore =
+            Self::primitive_needs_pko_coordinate_restore(&primitive).then(CoordTransform::new);
+        let coordinate_restore = coordinate_restore.as_ref();
 
-        // Process the single primitive
-        for (semantic, accessor) in primitive.attributes() {
-            match semantic {
-                gltf::Semantic::Positions => {
-                    let view = accessor.view().unwrap();
-                    let buffer = view.buffer();
-                    let data_idx = accessor.offset() + view.offset();
-                    let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                    let data_as_slice = &data[data_idx..];
+        mesh.read_primitive_vertex_streams(
+            &primitive,
+            buffers,
+            coordinate_restore,
+            &mut joint_seq_u16,
+            &mut weight_seq,
+        )?;
 
-                    let mut reader = std::io::Cursor::new(data_as_slice);
-                    for _ in 0..accessor.count() {
-                        let vertex = LwVector3::read_from(&mut reader)?;
-                        mesh.vertex_seq.push(vertex);
-                    }
-                }
-
-                gltf::Semantic::Normals => {
-                    let view = accessor.view().unwrap();
-                    let buffer = view.buffer();
-                    let data_idx = accessor.offset() + view.offset();
-                    let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                    let data_as_slice = &data[data_idx..];
-
-                    let mut reader = std::io::Cursor::new(data_as_slice);
-                    for _ in 0..accessor.count() {
-                        let vertex_normal = LwVector3::read_from(&mut reader)?;
-                        mesh.normal_seq.push(vertex_normal);
-                    }
-                }
-
-                gltf::Semantic::Colors(_) => {
-                    let view = accessor.view().unwrap();
-                    let buffer = view.buffer();
-                    let data_idx = accessor.offset() + view.offset();
-                    let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                    let data_as_slice = &data[data_idx..];
-                    let mut reader = std::io::Cursor::new(data_as_slice);
-                    for _ in 0..accessor.count() {
-                        let r = read_f32_le(&mut reader)?;
-                        let g = read_f32_le(&mut reader)?;
-                        let b = read_f32_le(&mut reader)?;
-                        let a = read_f32_le(&mut reader)?;
-                        let packed = ((r * 255.0).round() as u32)
-                            | (((g * 255.0).round() as u32) << 8)
-                            | (((b * 255.0).round() as u32) << 16)
-                            | (((a * 255.0).round() as u32) << 24);
-                        mesh.vercol_seq.push(packed);
-                    }
-                }
-
-                gltf::Semantic::Joints(_) => {
-                    let view = accessor.view().unwrap();
-                    let buffer = view.buffer();
-                    let data_idx = accessor.offset() + view.offset();
-                    let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                    let data_as_slice = &data[data_idx..];
-
-                    let mut reader = std::io::Cursor::new(data_as_slice);
-                    for _ in 0..accessor.count() {
-                        let mut joints_u16 = [0u16; 4];
-                        joints_u16.iter_mut().for_each(|j| {
-                            *j = read_u16_le(&mut reader).unwrap();
-                        });
-                        joint_seq_u16.push(joints_u16);
-                    }
-                }
-
-                gltf::Semantic::Weights(_) => {
-                    let view = accessor.view().unwrap();
-                    let buffer = view.buffer();
-                    let data_idx = accessor.offset() + view.offset();
-                    let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                    let data_as_slice = &data[data_idx..];
-
-                    let mut reader = std::io::Cursor::new(data_as_slice);
-                    for _ in 0..accessor.count() {
-                        let mut weight = [0.0f32; 4];
-                        weight.iter_mut().for_each(|w| {
-                            *w = read_f32_le(&mut reader).unwrap();
-                        });
-                        weight_seq.push(weight);
-                    }
-                }
-
-                gltf::Semantic::TexCoords(_) => {
-                    let view = accessor.view().unwrap();
-                    let buffer = view.buffer();
-                    let data_idx = accessor.offset() + view.offset();
-                    let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                    let data_as_slice = &data[data_idx..];
-
-                    let mut reader = std::io::Cursor::new(data_as_slice);
-                    let mut texcoords: Vec<LwVector2> = vec![];
-
-                    for _ in 0..accessor.count() {
-                        texcoords.push(LwVector2::read_from(&mut reader).unwrap());
-                    }
-                    mesh.texcoord_seq[0] = texcoords;
-                }
-
-                _ => return Err(anyhow::anyhow!("Unsupported semantic: {:?}", semantic)),
-            };
-        }
-
-        // Process indices
-        let gltf_vi_accessor = primitive.indices().unwrap();
-        let gltf_vi_view = gltf_vi_accessor.view().unwrap();
-        let gltf_vi_buffer = gltf_vi_view.buffer();
-        let gltf_vi_data_idx = gltf_vi_accessor.offset() + gltf_vi_view.offset();
-        let gltf_vi_data = buffers.get(gltf_vi_buffer.index()).unwrap().0.as_slice();
-        let gltf_vi_data_as_slice = &gltf_vi_data[gltf_vi_data_idx..];
-        let mut vi_reader = std::io::Cursor::new(gltf_vi_data_as_slice);
-
-        let mut index_seq: Vec<u32> = vec![];
-        match gltf_vi_accessor.data_type() {
-            gltf::accessor::DataType::U16 => {
-                for _ in 0..gltf_vi_accessor.count() {
-                    index_seq.push(read_u16_le(&mut vi_reader).unwrap() as u32);
-                }
-            }
-            gltf::accessor::DataType::U32 => {
-                for _ in 0..gltf_vi_accessor.count() {
-                    index_seq.push(read_u32_le(&mut vi_reader).unwrap());
-                }
-            }
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "Unsupported index data type: {:?}",
-                    gltf_vi_accessor.data_type()
-                ));
-            }
-        }
-        mesh.index_seq = index_seq;
+        mesh.index_seq = read_primitive_indices(
+            &primitive,
+            buffers,
+            mesh.vertex_seq.len(),
+            coordinate_restore,
+        )?;
 
         // Build bone_index_seq from joint data
         let mut lab_bones_in_order = Vec::new();
@@ -1610,7 +1750,7 @@ impl CharacterMeshInfo {
             }
         }
 
-        let bone_index_seq = lab_bones_in_order;
+        let bone_index_seq = Self::pko_bone_index_seq(&lab_bones_in_order, pko_metadata.as_ref());
 
         let mut lab_bone_pos_to_bone_seq_idx = HashMap::<u32, u32>::new();
         for (bone_seq_idx, &lab_bone_pos) in bone_index_seq.iter().enumerate() {
@@ -1738,6 +1878,7 @@ impl CharacterMeshInfo {
 
         mesh.vertex_element_seq = vertex_elements;
         mesh.header.vertex_element_num = mesh.vertex_element_seq.len() as u32;
+        mesh.apply_pko_metadata(pko_metadata.as_ref());
 
         Ok(mesh)
     }
@@ -1809,141 +1950,25 @@ impl CharacterMeshInfo {
 
         let mut joint_seq_u16: Vec<[u16; 4]> = vec![];
         let mut weight_seq: Vec<[f32; 4]> = vec![];
+        let pko_metadata = Self::pko_metadata_from_primitive(&primitive);
+        let coordinate_restore =
+            Self::primitive_needs_pko_coordinate_restore(&primitive).then(CoordTransform::new);
+        let coordinate_restore = coordinate_restore.as_ref();
 
-        // Process the primitive attributes
-        for (semantic, accessor) in primitive.attributes() {
-            match semantic {
-                gltf::Semantic::Positions => {
-                    let view = accessor.view().unwrap();
-                    let buffer = view.buffer();
-                    let data_idx = accessor.offset() + view.offset();
-                    let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                    let data_as_slice = &data[data_idx..];
+        mesh.read_primitive_vertex_streams(
+            &primitive,
+            buffers,
+            coordinate_restore,
+            &mut joint_seq_u16,
+            &mut weight_seq,
+        )?;
 
-                    let mut reader = std::io::Cursor::new(data_as_slice);
-                    for _ in 0..accessor.count() {
-                        let vertex = LwVector3::read_from(&mut reader)?;
-                        mesh.vertex_seq.push(vertex);
-                    }
-                }
-
-                gltf::Semantic::Normals => {
-                    let view = accessor.view().unwrap();
-                    let buffer = view.buffer();
-                    let data_idx = accessor.offset() + view.offset();
-                    let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                    let data_as_slice = &data[data_idx..];
-
-                    let mut reader = std::io::Cursor::new(data_as_slice);
-                    for _ in 0..accessor.count() {
-                        let vertex_normal = LwVector3::read_from(&mut reader)?;
-                        mesh.normal_seq.push(vertex_normal);
-                    }
-                }
-
-                gltf::Semantic::Colors(_) => {
-                    let view = accessor.view().unwrap();
-                    let buffer = view.buffer();
-                    let data_idx = accessor.offset() + view.offset();
-                    let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                    let data_as_slice = &data[data_idx..];
-                    let mut reader = std::io::Cursor::new(data_as_slice);
-                    for _ in 0..accessor.count() {
-                        let r = read_f32_le(&mut reader)?;
-                        let g = read_f32_le(&mut reader)?;
-                        let b = read_f32_le(&mut reader)?;
-                        let a = read_f32_le(&mut reader)?;
-                        let packed = ((r * 255.0).round() as u32)
-                            | (((g * 255.0).round() as u32) << 8)
-                            | (((b * 255.0).round() as u32) << 16)
-                            | (((a * 255.0).round() as u32) << 24);
-                        mesh.vercol_seq.push(packed);
-                    }
-                }
-
-                gltf::Semantic::Joints(_) => {
-                    let view = accessor.view().unwrap();
-                    let buffer = view.buffer();
-                    let data_idx = accessor.offset() + view.offset();
-                    let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                    let data_as_slice = &data[data_idx..];
-
-                    let mut reader = std::io::Cursor::new(data_as_slice);
-                    for _ in 0..accessor.count() {
-                        let mut joints_u16 = [0u16; 4];
-                        joints_u16.iter_mut().for_each(|j| {
-                            *j = read_u16_le(&mut reader).unwrap();
-                        });
-                        joint_seq_u16.push(joints_u16);
-                    }
-                }
-
-                gltf::Semantic::Weights(_) => {
-                    let view = accessor.view().unwrap();
-                    let buffer = view.buffer();
-                    let data_idx = accessor.offset() + view.offset();
-                    let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                    let data_as_slice = &data[data_idx..];
-
-                    let mut reader = std::io::Cursor::new(data_as_slice);
-                    for _ in 0..accessor.count() {
-                        let mut weight = [0.0f32; 4];
-                        weight.iter_mut().for_each(|w| {
-                            *w = read_f32_le(&mut reader).unwrap();
-                        });
-                        weight_seq.push(weight);
-                    }
-                }
-
-                gltf::Semantic::TexCoords(_) => {
-                    let view = accessor.view().unwrap();
-                    let buffer = view.buffer();
-                    let data_idx = accessor.offset() + view.offset();
-                    let data = buffers.get(buffer.index()).unwrap().0.as_slice();
-                    let data_as_slice = &data[data_idx..];
-
-                    let mut reader = std::io::Cursor::new(data_as_slice);
-                    let mut texcoords: Vec<LwVector2> = vec![];
-
-                    for _ in 0..accessor.count() {
-                        texcoords.push(LwVector2::read_from(&mut reader).unwrap());
-                    }
-                    mesh.texcoord_seq[0] = texcoords;
-                }
-
-                _ => return Err(anyhow::anyhow!("Unsupported semantic: {:?}", semantic)),
-            };
-        }
-
-        // Process indices
-        let gltf_vi_accessor = primitive.indices().unwrap();
-        let gltf_vi_view = gltf_vi_accessor.view().unwrap();
-        let gltf_vi_buffer = gltf_vi_view.buffer();
-        let gltf_vi_data_idx = gltf_vi_accessor.offset() + gltf_vi_view.offset();
-        let gltf_vi_data = buffers.get(gltf_vi_buffer.index()).unwrap().0.as_slice();
-        let gltf_vi_data_as_slice = &gltf_vi_data[gltf_vi_data_idx..];
-        let mut vi_reader = std::io::Cursor::new(gltf_vi_data_as_slice);
-
-        let mut index_seq: Vec<u32> = vec![];
-        match gltf_vi_accessor.data_type() {
-            gltf::accessor::DataType::U16 => {
-                for _ in 0..gltf_vi_accessor.count() {
-                    index_seq.push(read_u16_le(&mut vi_reader).unwrap() as u32);
-                }
-            }
-            gltf::accessor::DataType::U32 => {
-                for _ in 0..gltf_vi_accessor.count() {
-                    index_seq.push(read_u32_le(&mut vi_reader).unwrap());
-                }
-            }
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "Unsupported index data type: {:?}",
-                    gltf_vi_accessor.data_type()
-                ));
-            }
-        }
-        mesh.index_seq = index_seq;
+        mesh.index_seq = read_primitive_indices(
+            &primitive,
+            buffers,
+            mesh.vertex_seq.len(),
+            coordinate_restore,
+        )?;
 
         // Build bone_index_seq from joint data
         let mut lab_bones_in_order = Vec::new();
@@ -1957,7 +1982,7 @@ impl CharacterMeshInfo {
             }
         }
 
-        let bone_index_seq = lab_bones_in_order;
+        let bone_index_seq = Self::pko_bone_index_seq(&lab_bones_in_order, pko_metadata.as_ref());
 
         let mut lab_bone_pos_to_bone_seq_idx = HashMap::<u32, u32>::new();
         for (bone_seq_idx, &lab_bone_pos) in bone_index_seq.iter().enumerate() {
@@ -2085,6 +2110,7 @@ impl CharacterMeshInfo {
 
         mesh.vertex_element_seq = vertex_elements;
         mesh.header.vertex_element_num = mesh.vertex_element_seq.len() as u32;
+        mesh.apply_pko_metadata(pko_metadata.as_ref());
 
         Ok(mesh)
     }
@@ -2179,12 +2205,284 @@ impl CharacterMeshInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_texture_stem;
+    use super::{decode_texture_stem, CharacterMeshInfo};
+    use crate::animation::character::{LwBoneFile, LwBoneInfoHeader};
+
+    fn empty_bone_file() -> LwBoneFile {
+        LwBoneFile {
+            version: 0,
+            old_version: 0,
+            header: LwBoneInfoHeader {
+                bone_num: 0,
+                frame_num: 0,
+                dummy_num: 0,
+                key_type: 0,
+            },
+            base_seq: Vec::new(),
+            invmat_seq: Vec::new(),
+            dummy_seq: Vec::new(),
+            key_seq: Vec::new(),
+            source_bytes: None,
+            prefer_source_bytes: false,
+        }
+    }
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(values.len() * std::mem::size_of::<f32>());
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn gltf_doc(json: &str) -> ::gltf::Document {
+        let root = ::gltf::json::deserialize::from_str(json).expect("test glTF JSON should parse");
+        ::gltf::Document::from_json(root).expect("test glTF document should be valid")
+    }
+
+    fn interleaved_position_normal_doc() -> (::gltf::Document, Vec<::gltf::buffer::Data>) {
+        let mut buffer = Vec::new();
+        for values in [
+            [1.0, 2.0, 3.0],
+            [0.0, 0.0, 1.0],
+            [4.0, 5.0, 6.0],
+            [0.0, 1.0, 0.0],
+            [7.0, 8.0, 9.0],
+            [1.0, 0.0, 0.0],
+        ] {
+            buffer.extend_from_slice(&f32_bytes(&values));
+        }
+        let doc = gltf_doc(
+            r#"{
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": 72 }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 72, "byteStride": 24 }],
+                "accessors": [{
+                    "bufferView": 0,
+                    "byteOffset": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [1.0, 2.0, 3.0],
+                    "max": [7.0, 8.0, 9.0]
+                }, {
+                    "bufferView": 0,
+                    "byteOffset": 12,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3"
+                }],
+                "meshes": [{
+                    "primitives": [{
+                        "attributes": { "POSITION": 0, "NORMAL": 1 },
+                        "mode": 4
+                    }]
+                }]
+            }"#,
+        );
+        (doc, vec![::gltf::buffer::Data(buffer)])
+    }
+
+    fn primitive_with_unused_tangents_doc() -> (::gltf::Document, Vec<::gltf::buffer::Data>) {
+        let mut buffer = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        buffer.extend_from_slice(&f32_bytes(&[
+            1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0,
+        ]));
+        let doc = gltf_doc(
+            r#"{
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": 84 }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                    { "buffer": 0, "byteOffset": 36, "byteLength": 48 }
+                ],
+                "accessors": [{
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0],
+                    "max": [1.0, 1.0, 0.0]
+                }, {
+                    "bufferView": 1,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC4"
+                }],
+                "meshes": [{
+                    "primitives": [{
+                        "attributes": { "POSITION": 0, "TANGENT": 1 },
+                        "mode": 4
+                    }]
+                }]
+            }"#,
+        );
+        (doc, vec![::gltf::buffer::Data(buffer)])
+    }
 
     #[test]
     fn decodes_gbk_texture_stem_without_utf8_panic() {
         // "测试" encoded as GBK, with an extension and null padding.
         let bytes = [0xb2, 0xe2, 0xca, 0xd4, b'.', b't', b'g', b'a', 0];
         assert_eq!(decode_texture_stem(&bytes), "测试");
+    }
+
+    #[test]
+    fn imports_non_indexed_triangle_primitive_with_sequential_indices() {
+        let positions = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let doc = gltf_doc(
+            r#"{
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": 36 }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+                "accessors": [{
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0],
+                    "max": [1.0, 1.0, 0.0]
+                }],
+                "meshes": [{
+                    "primitives": [{
+                        "attributes": { "POSITION": 0 },
+                        "mode": 4
+                    }]
+                }]
+            }"#,
+        );
+        let buffers = vec![::gltf::buffer::Data(positions)];
+        let images = Vec::new();
+        let bone_file = empty_bone_file();
+
+        let mesh = CharacterMeshInfo::from_gltf_primitive(&doc, &buffers, &images, &bone_file, 0)
+            .expect("non-indexed triangle primitive should import");
+
+        assert_eq!(mesh.index_seq, vec![0, 2, 1]);
+        assert_eq!(mesh.header.index_num, 3);
+        assert_eq!(mesh.subset_seq[0].primitive_num, 1);
+    }
+
+    #[test]
+    fn imports_unsigned_byte_indices() {
+        let mut buffer = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        buffer.extend_from_slice(&[2, 1, 0]);
+        let doc = gltf_doc(
+            r#"{
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": 39 }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                    { "buffer": 0, "byteOffset": 36, "byteLength": 3 }
+                ],
+                "accessors": [{
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0],
+                    "max": [1.0, 1.0, 0.0]
+                }, {
+                    "bufferView": 1,
+                    "componentType": 5121,
+                    "count": 3,
+                    "type": "SCALAR"
+                }],
+                "meshes": [{
+                    "primitives": [{
+                        "attributes": { "POSITION": 0 },
+                        "indices": 1,
+                        "mode": 4
+                    }]
+                }]
+            }"#,
+        );
+        let buffers = vec![::gltf::buffer::Data(buffer)];
+        let images = Vec::new();
+        let bone_file = empty_bone_file();
+
+        let mesh = CharacterMeshInfo::from_gltf_primitive(&doc, &buffers, &images, &bone_file, 0)
+            .expect("unsigned byte indices should import");
+
+        assert_eq!(mesh.index_seq, vec![2, 0, 1]);
+        assert_eq!(mesh.header.index_num, 3);
+        assert_eq!(mesh.subset_seq[0].primitive_num, 1);
+    }
+
+    #[test]
+    fn imports_interleaved_vertex_attributes_with_byte_stride() {
+        let (doc, buffers) = interleaved_position_normal_doc();
+        let images = Vec::new();
+        let bone_file = empty_bone_file();
+
+        let mesh = CharacterMeshInfo::from_gltf_primitive(&doc, &buffers, &images, &bone_file, 0)
+            .expect("interleaved vertex attributes should import");
+
+        let positions: Vec<_> = mesh
+            .vertex_seq
+            .iter()
+            .map(|value| value.to_slice())
+            .collect();
+        assert_eq!(
+            positions,
+            vec![[1.0, 3.0, 2.0], [4.0, 6.0, 5.0], [7.0, 9.0, 8.0]]
+        );
+        let normals: Vec<_> = mesh
+            .normal_seq
+            .iter()
+            .map(|value| value.to_slice())
+            .collect();
+        assert_eq!(
+            normals,
+            vec![[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]
+        );
+        assert_eq!(mesh.index_seq, vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn imports_primitive_with_unused_tangents() {
+        let (doc, buffers) = primitive_with_unused_tangents_doc();
+        let images = Vec::new();
+        let bone_file = empty_bone_file();
+
+        let mesh = CharacterMeshInfo::from_gltf_primitive(&doc, &buffers, &images, &bone_file, 0)
+            .expect("unused tangents should not block character import");
+
+        assert_eq!(mesh.vertex_seq.len(), 3);
+        assert_eq!(mesh.index_seq, vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn imports_interleaved_vertex_attributes_with_byte_stride_from_mesh_path() {
+        let (doc, buffers) = interleaved_position_normal_doc();
+        let images = Vec::new();
+        let bone_file = empty_bone_file();
+
+        let mesh = CharacterMeshInfo::from_gltf_mesh(&doc, &buffers, &images, &bone_file, 0)
+            .expect("mesh import should honor interleaved vertex attributes");
+
+        let positions: Vec<_> = mesh
+            .vertex_seq
+            .iter()
+            .map(|value| value.to_slice())
+            .collect();
+        assert_eq!(
+            positions,
+            vec![[1.0, 3.0, 2.0], [4.0, 6.0, 5.0], [7.0, 9.0, 8.0]]
+        );
+        assert_eq!(mesh.index_seq, vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn legacy_whole_document_import_ignores_unused_tangents() {
+        let (doc, buffers) = primitive_with_unused_tangents_doc();
+        let images = Vec::new();
+        let bone_file = empty_bone_file();
+
+        let mesh = CharacterMeshInfo::from_gltf(&doc, &buffers, &images, &bone_file)
+            .expect("whole-document import should ignore unused tangents");
+
+        assert_eq!(mesh.vertex_seq.len(), 3);
+        assert_eq!(mesh.index_seq, vec![0, 2, 1]);
     }
 }

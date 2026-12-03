@@ -5,7 +5,7 @@ export const getProjectList = async (): Promise<Project[]> => {
   return invoke("get_projects_list");
 };
 
-export const getCurrentProject = async (): Promise<Project> => {
+export const getCurrentProject = async (): Promise<Project | null> => {
   return invoke("get_current_project");
 };
 

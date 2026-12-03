@@ -11,6 +11,7 @@
 - `pnpm tauri dev`: run the desktop app with hot reload (expects port 1420).
 - `pnpm dev`: run the Vite web dev server only.
 - `pnpm build`: type-check and build the frontend bundle.
+- `pnpm test:run`: run the frontend test suite once. For a feature change, pass a test path to `pnpm exec vitest run`.
 - `pnpm tauri build`: build the production desktop app.
 - `cd src-tauri && cargo build`: build the Rust backend.
 - `cd src-tauri && cargo test`: run Rust tests.
@@ -24,7 +25,7 @@
 
 ## Testing Guidelines
 - Rust tests live in `#[cfg(test)]` modules within `src-tauri/` sources.
-- No frontend test harness is configured; focus on `cargo test` for backend changes and manual UI checks for frontend changes.
+- Frontend tests use Vitest. Component and routing tests live alongside the feature they cover. Use the desktop app for checks that need a native window, renderer or local source assets.
 - When adding tests, name them descriptively (for example `is_able_to_convert_lab_back_to_gltf`).
 
 ## Commit & Pull Request Guidelines

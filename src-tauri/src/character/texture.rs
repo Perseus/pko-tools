@@ -1,25 +1,26 @@
-use std::io::Seek;
+use std::{io::Seek, path::Path};
 
+use base64::{prelude::BASE64_STANDARD, Engine};
 use binrw::{binwrite, BinWrite};
 
 use gltf::{buffer, Document};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use crate::texture_pipeline::converter::{self, TextureConvertOptions};
 
 use crate::{
     animation::character::{LW_INVALID_INDEX, LW_MAX_NAME},
     d3d::{D3DFormat, D3DPool},
+    text_encoding,
 };
 
 fn serialize_fixed_cstr<const N: usize, S: serde::Serializer>(
     buf: &[u8; N],
     ser: S,
 ) -> Result<S::Ok, S::Error> {
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(N);
-    let s = String::from_utf8_lossy(&buf[..end]);
-    ser.serialize_str(&s)
+    ser.serialize_str(&text_encoding::decode_gbk_cstr(buf))
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -141,7 +142,7 @@ impl TryFrom<u32> for TextureType {
     }
 }
 
-#[derive(Clone, Serialize, BinWrite)]
+#[derive(Clone, Serialize)]
 pub struct CharMaterial {
     // diffuse
     // base color of the material when lit by diffuse (direct) light
@@ -185,6 +186,63 @@ impl CharMaterial {
             emi: None,
             power: 0.0,
         }
+    }
+
+    pub const fn binary_size() -> usize {
+        std::mem::size_of::<f32>() * 17
+    }
+}
+
+impl BinWrite for CharMaterial {
+    type Args<'a> = ();
+
+    fn write_options<W: std::io::Write + Seek>(
+        &self,
+        writer: &mut W,
+        _endian: binrw::Endian,
+        _args: Self::Args<'_>,
+    ) -> binrw::BinResult<()> {
+        let default_spe = ColorValue4F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        let default_emi = ColorValue4F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+
+        ColorValue4F::write_le(&self.dif, writer)?;
+        ColorValue4F::write_le(&self.amb, writer)?;
+        ColorValue4F::write_le(self.spe.as_ref().unwrap_or(&default_spe), writer)?;
+        ColorValue4F::write_le(self.emi.as_ref().unwrap_or(&default_emi), writer)?;
+        f32::write_le(&self.power, writer)?;
+
+        Ok(())
+    }
+}
+
+impl TextureInfo {
+    pub const fn binary_size() -> usize {
+        std::mem::size_of::<u32>() * 10
+            + std::mem::size_of::<LwColorValue4b>()
+            + LW_MAX_NAME
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<RenderStateAtom>() * 8
+    }
+}
+
+impl CharMaterialTextureInfo {
+    pub fn binary_size(&self) -> usize {
+        let _ = self;
+        std::mem::size_of::<f32>()
+            + std::mem::size_of::<u32>()
+            + CharMaterial::binary_size()
+            + std::mem::size_of::<RenderStateAtom>() * 8
+            + TextureInfo::binary_size() * 4
     }
 }
 
@@ -310,7 +368,303 @@ pub struct CharMaterialTextureInfo {
     pub tex_seq: [TextureInfo; 4],
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PkoMaterialExtras {
+    pko_material: PkoMaterialMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PkoTextureSourceExtras {
+    pko_texture_source: PkoTextureSourceMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PkoTextureSourceMetadata {
+    file_name: String,
+    data_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PkoMaterialMetadata {
+    opacity: f32,
+    transp_type: u32,
+    material: PkoCharMaterialMetadata,
+    rs_set: [RenderStateAtom; 8],
+    tex_seq: Vec<PkoTextureInfoMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PkoCharMaterialMetadata {
+    dif: [f32; 4],
+    amb: [f32; 4],
+    spe: Option<[f32; 4]>,
+    emi: Option<[f32; 4]>,
+    power: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PkoTextureInfoMetadata {
+    stage: u32,
+    level: u32,
+    usage: u32,
+    d3d_format: u32,
+    d3d_pool: u32,
+    byte_alignment_flag: u32,
+    texture_type: u32,
+    width: u32,
+    height: u32,
+    colorkey_type: u32,
+    colorkey: u32,
+    file_name: Vec<u8>,
+    data: u32,
+    tss_set: [RenderStateAtom; 8],
+}
+
+impl From<&CharMaterialTextureInfo> for PkoMaterialMetadata {
+    fn from(material: &CharMaterialTextureInfo) -> Self {
+        Self {
+            opacity: material.opacity,
+            transp_type: material.transp_type as u32,
+            material: PkoCharMaterialMetadata {
+                dif: material.material.dif.to_slice(),
+                amb: material.material.amb.to_slice(),
+                spe: material.material.spe.as_ref().map(ColorValue4F::to_slice),
+                emi: material.material.emi.as_ref().map(ColorValue4F::to_slice),
+                power: material.material.power,
+            },
+            rs_set: material.rs_set,
+            tex_seq: material
+                .tex_seq
+                .iter()
+                .map(|tex| PkoTextureInfoMetadata {
+                    stage: tex.stage,
+                    level: tex.level,
+                    usage: tex.usage,
+                    d3d_format: tex.d3d_format as u32,
+                    d3d_pool: tex.d3d_pool as u32,
+                    byte_alignment_flag: tex.byte_alignment_flag,
+                    texture_type: tex._type as u32,
+                    width: tex.width,
+                    height: tex.height,
+                    colorkey_type: tex.colorkey_type as u32,
+                    colorkey: tex.colorkey.to_color(),
+                    file_name: tex.file_name.to_vec(),
+                    data: tex.data,
+                    tss_set: tex.tss_set,
+                })
+                .collect(),
+        }
+    }
+}
+
 impl CharMaterialTextureInfo {
+    fn metadata_texture_file_name(
+        metadata: Option<&PkoMaterialMetadata>,
+        fallback_stem: &str,
+    ) -> String {
+        let metadata_name = metadata
+            .and_then(|metadata| metadata.tex_seq.first())
+            .map(|texture| text_encoding::decode_gbk_cstr(&texture.file_name))
+            .filter(|name| !name.is_empty());
+
+        metadata_name.unwrap_or_else(|| format!("{fallback_stem}.bmp"))
+    }
+
+    fn texture_file_name_cstr(file_name: &str) -> [u8; LW_MAX_NAME] {
+        text_encoding::encode_gbk_cstr::<LW_MAX_NAME>(file_name)
+    }
+
+    pub(crate) fn pko_texture_source_extras(
+        file_name: &str,
+        raw_bytes: &[u8],
+    ) -> Option<Box<RawValue>> {
+        let extras = PkoTextureSourceExtras {
+            pko_texture_source: PkoTextureSourceMetadata {
+                file_name: file_name.to_string(),
+                data_base64: BASE64_STANDARD.encode(raw_bytes),
+            },
+        };
+        serde_json::to_string(&extras)
+            .ok()
+            .and_then(|json| RawValue::from_string(json).ok())
+    }
+
+    fn apply_gltf_material_colors(&mut self, gltf_mat: &gltf::Material<'_>) {
+        let roughness = gltf_mat.pbr_metallic_roughness();
+        let base_color_factor = roughness.base_color_factor();
+        let emissive_factor = gltf_mat.emissive_factor();
+
+        self.material = CharMaterial {
+            emi: Some(ColorValue4F {
+                r: emissive_factor[0],
+                g: emissive_factor[1],
+                b: emissive_factor[2],
+                a: 0.0,
+            }),
+            dif: ColorValue4F {
+                r: base_color_factor[0],
+                g: base_color_factor[1],
+                b: base_color_factor[2],
+                a: base_color_factor[3],
+            },
+            amb: ColorValue4F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            },
+            spe: Some(ColorValue4F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            }),
+            power: 0.0,
+        };
+    }
+
+    fn file_texture_info(file_name: &str) -> TextureInfo {
+        TextureInfo {
+            stage: 0,
+            level: u32::MAX,
+            usage: 0,
+            d3d_format: D3DFormat::Unknown,
+            d3d_pool: D3DPool::Managed,
+            _type: TextureType::File,
+            colorkey: LwColorValue4b::from_color(0),
+            colorkey_type: ColorKeyType::None,
+            data: 0,
+            byte_alignment_flag: 0,
+            file_name: Self::texture_file_name_cstr(file_name),
+            width: 0,
+            height: 0,
+            tss_set: [RenderStateAtom::new(); 8],
+        }
+    }
+
+    fn image_data_for_source<'a>(
+        images: &'a [gltf::image::Data],
+        source_image: &gltf::Image<'_>,
+    ) -> anyhow::Result<&'a gltf::image::Data> {
+        images.get(source_image.index()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "glTF image {} is referenced by a material but decoded image data is missing",
+                source_image.index()
+            )
+        })
+    }
+
+    fn texture_output_path(
+        texture_output_dir: Option<&Path>,
+        file_name: &str,
+    ) -> std::path::PathBuf {
+        let file_name = Path::new(file_name)
+            .file_name()
+            .and_then(|file_name| file_name.to_str())
+            .filter(|file_name| !file_name.is_empty())
+            .unwrap_or(file_name);
+
+        texture_output_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from("./imports/character/texture/character"))
+            .join(file_name)
+    }
+
+    pub(crate) fn pko_metadata_extras(&self) -> Option<Box<RawValue>> {
+        let extras = PkoMaterialExtras {
+            pko_material: PkoMaterialMetadata::from(self),
+        };
+        serde_json::to_string(&extras)
+            .ok()
+            .and_then(|json| RawValue::from_string(json).ok())
+    }
+
+    fn pko_metadata_from_gltf_material(
+        material: &gltf::Material<'_>,
+    ) -> Option<PkoMaterialMetadata> {
+        material
+            .extras()
+            .as_ref()
+            .and_then(|extras| serde_json::from_str::<PkoMaterialExtras>(extras.get()).ok())
+            .map(|extras| extras.pko_material)
+    }
+
+    fn pko_texture_source_bytes_from_gltf_image(image: &gltf::Image<'_>) -> Option<Vec<u8>> {
+        image
+            .extras()
+            .as_ref()
+            .and_then(|extras| serde_json::from_str::<PkoTextureSourceExtras>(extras.get()).ok())
+            .and_then(|extras| {
+                BASE64_STANDARD
+                    .decode(extras.pko_texture_source.data_base64)
+                    .ok()
+            })
+    }
+
+    fn write_gltf_texture_image(
+        source_image: &gltf::Image<'_>,
+        image_data: &gltf::image::Data,
+        output_path: &Path,
+    ) -> anyhow::Result<()> {
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        if let Some(raw_bytes) = Self::pko_texture_source_bytes_from_gltf_image(source_image) {
+            std::fs::write(output_path, raw_bytes)?;
+        } else {
+            converter::convert_gltf_image_to_bmp(
+                image_data,
+                output_path,
+                &TextureConvertOptions::default(),
+            )?;
+        }
+
+        Ok(())
+    }
+
+    fn apply_pko_metadata(&mut self, metadata: Option<&PkoMaterialMetadata>) {
+        let Some(metadata) = metadata else {
+            return;
+        };
+
+        self.opacity = metadata.opacity;
+        self.transp_type = MaterialTextureInfoTransparencyType::try_from(metadata.transp_type)
+            .unwrap_or(self.transp_type);
+        self.material = CharMaterial {
+            dif: ColorValue4F::from_slice(&metadata.material.dif),
+            amb: ColorValue4F::from_slice(&metadata.material.amb),
+            spe: metadata.material.spe.as_ref().map(ColorValue4F::from_slice),
+            emi: metadata.material.emi.as_ref().map(ColorValue4F::from_slice),
+            power: metadata.material.power,
+        };
+        self.rs_set = metadata.rs_set;
+
+        for (texture, texture_metadata) in self.tex_seq.iter_mut().zip(&metadata.tex_seq) {
+            texture.stage = texture_metadata.stage;
+            texture.level = texture_metadata.level;
+            texture.usage = texture_metadata.usage;
+            texture.d3d_format =
+                D3DFormat::try_from(texture_metadata.d3d_format).unwrap_or(texture.d3d_format);
+            texture.d3d_pool =
+                D3DPool::try_from(texture_metadata.d3d_pool).unwrap_or(texture.d3d_pool);
+            texture.byte_alignment_flag = texture_metadata.byte_alignment_flag;
+            texture._type =
+                TextureType::try_from(texture_metadata.texture_type).unwrap_or(texture._type);
+            texture.width = texture_metadata.width;
+            texture.height = texture_metadata.height;
+            texture.colorkey_type = ColorKeyType::try_from(texture_metadata.colorkey_type)
+                .unwrap_or(texture.colorkey_type);
+            texture.colorkey = LwColorValue4b::from_color(texture_metadata.colorkey);
+            texture.file_name = [0; LW_MAX_NAME];
+            let file_name_len = texture_metadata.file_name.len().min(LW_MAX_NAME);
+            texture.file_name[..file_name_len]
+                .copy_from_slice(&texture_metadata.file_name[..file_name_len]);
+            texture.data = texture_metadata.data;
+            texture.tss_set = texture_metadata.tss_set;
+        }
+    }
+
     pub fn new() -> Self {
         let rs_set = [RenderStateAtom::new(); 8];
         let tex_seq = [
@@ -333,6 +687,7 @@ impl CharMaterialTextureInfo {
         buffers: &Vec<buffer::Data>,
         images: &Vec<gltf::image::Data>,
         model_id: u32,
+        texture_output_dir: Option<&Path>,
     ) -> anyhow::Result<Vec<Self>> {
         let mut material_seq: Vec<Self> = vec![];
         let mut material = Self::new();
@@ -342,71 +697,21 @@ impl CharMaterialTextureInfo {
         let model_id = format!("{:0>10}", model_id * 1000000);
 
         for gltf_mat in gltf.materials() {
+            let pko_metadata = Self::pko_metadata_from_gltf_material(&gltf_mat);
             let roughness = gltf_mat.pbr_metallic_roughness();
-            let base_color_texture = roughness.base_color_texture().unwrap();
-            let base_color_factor = roughness.base_color_factor();
-            let emissive_factor = gltf_mat.emissive_factor();
+            material.apply_gltf_material_colors(&gltf_mat);
+            if let Some(base_color_texture) = roughness.base_color_texture() {
+                let texture = base_color_texture.texture();
+                let source_image = texture.source();
+                let image_data = Self::image_data_for_source(images, &source_image)?;
+                let texture_file_name =
+                    Self::metadata_texture_file_name(pko_metadata.as_ref(), &model_id);
+                let output_path = Self::texture_output_path(texture_output_dir, &texture_file_name);
+                Self::write_gltf_texture_image(&source_image, image_data, &output_path)?;
 
-            let texture = base_color_texture.texture();
-            let image_data = images.get(texture.source().index()).unwrap();
-            let output_path = std::path::PathBuf::from(format!(
-                "./imports/character/texture/character/{}.bmp",
-                model_id
-            ));
-            converter::convert_gltf_image_to_bmp(
-                image_data,
-                &output_path,
-                &TextureConvertOptions::default(),
-            )?;
-
-            let mut file_name: [u8; 64] = [0; 64];
-            for (i, char) in format!("{}.bmp", model_id).chars().enumerate() {
-                file_name[i] = char as u8;
+                material.tex_seq[0] = Self::file_texture_info(&texture_file_name);
             }
-
-            material.tex_seq[0] = TextureInfo {
-                stage: 0,
-                level: u32::MAX, // LW_INVALID_INDEX - same as when reading from LGO file
-                usage: 0,
-                d3d_format: D3DFormat::Unknown,
-                d3d_pool: D3DPool::Managed, // Same as when reading from LGO file
-                _type: TextureType::File,
-                colorkey: LwColorValue4b::from_color(0),
-                colorkey_type: ColorKeyType::None,
-                data: 0,
-                byte_alignment_flag: 0,
-                file_name,
-                width: 0,
-                height: 0,
-                tss_set: [RenderStateAtom::new(); 8],
-            };
-            material.material = CharMaterial {
-                emi: Some(ColorValue4F {
-                    r: emissive_factor[0],
-                    g: emissive_factor[1],
-                    b: emissive_factor[2],
-                    a: 0.0,
-                }),
-                dif: ColorValue4F {
-                    r: base_color_factor[0],
-                    g: base_color_factor[1],
-                    b: base_color_factor[2],
-                    a: base_color_factor[3],
-                },
-                amb: ColorValue4F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 1.0,
-                },
-                spe: Some(ColorValue4F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 1.0,
-                }),
-                power: 0.0,
-            };
+            material.apply_pko_metadata(pko_metadata.as_ref());
         }
 
         material_seq.push(material);
@@ -421,6 +726,7 @@ impl CharMaterialTextureInfo {
         images: &Vec<gltf::image::Data>,
         model_id: u32,
         primitive_index: usize,
+        texture_output_dir: Option<&Path>,
     ) -> anyhow::Result<Vec<Self>> {
         let mut material_seq: Vec<Self> = vec![];
         let mut material = Self::new();
@@ -447,95 +753,28 @@ impl CharMaterialTextureInfo {
         // Generate file name based on model_id and primitive_index
         // e.g., model 725, primitive 1 -> 0725000001.bmp
         let file_id = format!("{:0>10}", model_id * 1000000 + primitive_index as u32);
+        let pko_metadata = found_material
+            .as_ref()
+            .and_then(Self::pko_metadata_from_gltf_material);
 
         if let Some(gltf_mat) = found_material {
             let roughness = gltf_mat.pbr_metallic_roughness();
+            material.apply_gltf_material_colors(&gltf_mat);
 
             if let Some(base_color_texture) = roughness.base_color_texture() {
-                let base_color_factor = roughness.base_color_factor();
-                let emissive_factor = gltf_mat.emissive_factor();
-
                 let texture = base_color_texture.texture();
-                let image_data = images.get(texture.source().index()).unwrap();
-                let output_path = std::path::PathBuf::from(format!(
-                    "./imports/character/texture/character/{}.bmp",
-                    file_id
-                ));
-                converter::convert_gltf_image_to_bmp(
-                    image_data,
-                    &output_path,
-                    &TextureConvertOptions::default(),
-                )?;
+                let source_image = texture.source();
+                let image_data = Self::image_data_for_source(images, &source_image)?;
+                let texture_file_name =
+                    Self::metadata_texture_file_name(pko_metadata.as_ref(), &file_id);
+                let output_path = Self::texture_output_path(texture_output_dir, &texture_file_name);
+                Self::write_gltf_texture_image(&source_image, image_data, &output_path)?;
 
-                let mut file_name: [u8; 64] = [0; 64];
-                for (i, char) in format!("{}.bmp", file_id).chars().enumerate() {
-                    file_name[i] = char as u8;
-                }
-
-                material.tex_seq[0] = TextureInfo {
-                    stage: 0,
-                    level: u32::MAX,
-                    usage: 0,
-                    d3d_format: D3DFormat::Unknown,
-                    d3d_pool: D3DPool::Managed,
-                    _type: TextureType::File,
-                    colorkey: LwColorValue4b::from_color(0),
-                    colorkey_type: ColorKeyType::None,
-                    data: 0,
-                    byte_alignment_flag: 0,
-                    file_name,
-                    width: 0,
-                    height: 0,
-                    tss_set: [RenderStateAtom::new(); 8],
-                };
-                material.material = CharMaterial {
-                    emi: Some(ColorValue4F {
-                        r: emissive_factor[0],
-                        g: emissive_factor[1],
-                        b: emissive_factor[2],
-                        a: 0.0,
-                    }),
-                    dif: ColorValue4F {
-                        r: base_color_factor[0],
-                        g: base_color_factor[1],
-                        b: base_color_factor[2],
-                        a: base_color_factor[3],
-                    },
-                    amb: ColorValue4F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 1.0,
-                    },
-                    spe: Some(ColorValue4F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 1.0,
-                    }),
-                    power: 0.0,
-                };
-            } else {
-                // No texture, use default material with file_id as texture name
-                let mut file_name: [u8; 64] = [0; 64];
-                for (i, char) in format!("{}.bmp", file_id).chars().enumerate() {
-                    file_name[i] = char as u8;
-                }
-                material.tex_seq[0].file_name = file_name;
-                material.tex_seq[0]._type = TextureType::File;
-                material.tex_seq[0].stage = 0;
+                material.tex_seq[0] = Self::file_texture_info(&texture_file_name);
             }
-        } else {
-            // No material found, use default with file_id
-            let mut file_name: [u8; 64] = [0; 64];
-            for (i, char) in format!("{}.bmp", file_id).chars().enumerate() {
-                file_name[i] = char as u8;
-            }
-            material.tex_seq[0].file_name = file_name;
-            material.tex_seq[0]._type = TextureType::File;
-            material.tex_seq[0].stage = 0;
         }
 
+        material.apply_pko_metadata(pko_metadata.as_ref());
         material_seq.push(material);
         Ok(material_seq)
     }
@@ -549,6 +788,7 @@ impl CharMaterialTextureInfo {
         images: &Vec<gltf::image::Data>,
         model_id: u32,
         mesh_index: usize,
+        texture_output_dir: Option<&Path>,
     ) -> anyhow::Result<Vec<Self>> {
         let mut material_seq: Vec<Self> = vec![];
         let mut material = Self::new();
@@ -565,97 +805,229 @@ impl CharMaterialTextureInfo {
         // Generate file name based on model_id and mesh_index
         // e.g., model 725, mesh 1 -> 0725000001.bmp
         let file_id = format!("{:0>10}", model_id * 1000000 + mesh_index as u32);
+        let pko_metadata = found_material
+            .as_ref()
+            .and_then(Self::pko_metadata_from_gltf_material);
 
         if let Some(gltf_mat) = found_material {
             let roughness = gltf_mat.pbr_metallic_roughness();
+            material.apply_gltf_material_colors(&gltf_mat);
 
             if let Some(base_color_texture) = roughness.base_color_texture() {
-                let base_color_factor = roughness.base_color_factor();
-                let emissive_factor = gltf_mat.emissive_factor();
-
                 let texture = base_color_texture.texture();
-                let image_data = images.get(texture.source().index()).unwrap();
-                let output_path = std::path::PathBuf::from(format!(
-                    "./imports/character/texture/character/{}.bmp",
-                    file_id
-                ));
-                converter::convert_gltf_image_to_bmp(
-                    image_data,
-                    &output_path,
-                    &TextureConvertOptions::default(),
-                )?;
+                let source_image = texture.source();
+                let image_data = Self::image_data_for_source(images, &source_image)?;
+                let texture_file_name =
+                    Self::metadata_texture_file_name(pko_metadata.as_ref(), &file_id);
+                let output_path = Self::texture_output_path(texture_output_dir, &texture_file_name);
+                Self::write_gltf_texture_image(&source_image, image_data, &output_path)?;
 
-                let mut file_name: [u8; 64] = [0; 64];
-                for (i, char) in format!("{}.bmp", file_id).chars().enumerate() {
-                    file_name[i] = char as u8;
-                }
-
-                material.tex_seq[0] = TextureInfo {
-                    stage: 0,
-                    level: u32::MAX,
-                    usage: 0,
-                    d3d_format: D3DFormat::Unknown,
-                    d3d_pool: D3DPool::Managed,
-                    _type: TextureType::File,
-                    colorkey: LwColorValue4b::from_color(0),
-                    colorkey_type: ColorKeyType::None,
-                    data: 0,
-                    byte_alignment_flag: 0,
-                    file_name,
-                    width: 0,
-                    height: 0,
-                    tss_set: [RenderStateAtom::new(); 8],
-                };
-                material.material = CharMaterial {
-                    emi: Some(ColorValue4F {
-                        r: emissive_factor[0],
-                        g: emissive_factor[1],
-                        b: emissive_factor[2],
-                        a: 0.0,
-                    }),
-                    dif: ColorValue4F {
-                        r: base_color_factor[0],
-                        g: base_color_factor[1],
-                        b: base_color_factor[2],
-                        a: base_color_factor[3],
-                    },
-                    amb: ColorValue4F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 1.0,
-                    },
-                    spe: Some(ColorValue4F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 1.0,
-                    }),
-                    power: 0.0,
-                };
-            } else {
-                // No texture, use default material with file_id as texture name
-                let mut file_name: [u8; 64] = [0; 64];
-                for (i, char) in format!("{}.bmp", file_id).chars().enumerate() {
-                    file_name[i] = char as u8;
-                }
-                material.tex_seq[0].file_name = file_name;
-                material.tex_seq[0]._type = TextureType::File;
-                material.tex_seq[0].stage = 0;
+                material.tex_seq[0] = Self::file_texture_info(&texture_file_name);
             }
-        } else {
-            // No material found, use default with file_id
-            let mut file_name: [u8; 64] = [0; 64];
-            for (i, char) in format!("{}.bmp", file_id).chars().enumerate() {
-                file_name[i] = char as u8;
-            }
-            material.tex_seq[0].file_name = file_name;
-            material.tex_seq[0]._type = TextureType::File;
-            material.tex_seq[0].stage = 0;
         }
 
+        material.apply_pko_metadata(pko_metadata.as_ref());
         material_seq.push(material);
         Ok(material_seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use binrw::BinWrite;
+    use std::io::Cursor;
+
+    fn gltf_doc(json: &str) -> gltf::Document {
+        let root = gltf::json::deserialize::from_str(json).expect("deserialize glTF JSON");
+        gltf::Document::from_json(root).expect("create glTF document")
+    }
+
+    fn material_metadata_with_texture_name(file_name: &[u8]) -> PkoMaterialMetadata {
+        let mut texture_name = vec![0; LW_MAX_NAME];
+        texture_name[..file_name.len()].copy_from_slice(file_name);
+
+        PkoMaterialMetadata {
+            opacity: 1.0,
+            transp_type: MaterialTextureInfoTransparencyType::Filter as u32,
+            material: PkoCharMaterialMetadata {
+                dif: [1.0, 1.0, 1.0, 1.0],
+                amb: [1.0, 1.0, 1.0, 1.0],
+                spe: None,
+                emi: None,
+                power: 0.0,
+            },
+            rs_set: [RenderStateAtom::new(); 8],
+            tex_seq: vec![PkoTextureInfoMetadata {
+                stage: 0,
+                level: 0,
+                usage: 0,
+                d3d_format: D3DFormat::Unknown as u32,
+                d3d_pool: D3DPool::Managed as u32,
+                byte_alignment_flag: 0,
+                texture_type: TextureType::File as u32,
+                width: 0,
+                height: 0,
+                colorkey_type: ColorKeyType::None as u32,
+                colorkey: 0,
+                file_name: texture_name,
+                data: 0,
+                tss_set: [RenderStateAtom::new(); 8],
+            }],
+        }
+    }
+
+    #[test]
+    fn char_material_texture_info_binary_size_matches_serialized_payload() {
+        let mut material = CharMaterialTextureInfo::new();
+        material.opacity = 0.5;
+        material.transp_type = MaterialTextureInfoTransparencyType::Additive1;
+        material.material.power = 12.0;
+        material.tex_seq[0] = CharMaterialTextureInfo::file_texture_info("texture.bmp");
+
+        let mut cursor = Cursor::new(Vec::new());
+        material
+            .write_le(&mut cursor)
+            .expect("serialize material texture info");
+
+        assert_eq!(material.binary_size(), cursor.into_inner().len());
+    }
+
+    #[test]
+    fn metadata_texture_file_name_decodes_gbk_texture_names() {
+        let metadata =
+            material_metadata_with_texture_name(&[0xb2, 0xe2, 0xca, 0xd4, b'.', b'b', b'm', b'p']);
+
+        assert_eq!(
+            CharMaterialTextureInfo::metadata_texture_file_name(Some(&metadata), "fallback"),
+            "测试.bmp"
+        );
+    }
+
+    #[test]
+    fn texture_file_name_cstr_encodes_gbk_texture_names() {
+        let bytes = CharMaterialTextureInfo::texture_file_name_cstr("测试.bmp");
+
+        assert_eq!(
+            &bytes[..8],
+            &[0xb2, 0xe2, 0xca, 0xd4, b'.', b'b', b'm', b'p']
+        );
+        assert_eq!(bytes[8], 0);
+    }
+
+    #[test]
+    fn texture_source_extras_roundtrip_original_bytes() {
+        let extras =
+            CharMaterialTextureInfo::pko_texture_source_extras("source.bmp", b"original bmp bytes")
+                .expect("texture source extras");
+        let json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "images": [
+                    {{
+                        "uri": "data:image/png;base64,AA==",
+                        "extras": {}
+                    }}
+                ]
+            }}"#,
+            extras.get()
+        );
+        let doc = gltf_doc(&json);
+        let image = doc.images().next().expect("image");
+
+        assert_eq!(
+            CharMaterialTextureInfo::pko_texture_source_bytes_from_gltf_image(&image)
+                .expect("source texture bytes"),
+            b"original bmp bytes"
+        );
+    }
+
+    #[test]
+    fn untextured_gltf_mesh_material_does_not_reference_missing_texture() {
+        let doc = gltf_doc(
+            r#"{
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": 0 }],
+                "bufferViews": [{ "buffer": 0, "byteLength": 0 }],
+                "accessors": [{
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 0,
+                    "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0],
+                    "max": [0.0, 0.0, 0.0]
+                }],
+                "materials": [{
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.25, 0.5, 0.75, 1.0]
+                    }
+                }],
+                "meshes": [{
+                    "primitives": [{
+                        "attributes": { "POSITION": 0 },
+                        "material": 0
+                    }]
+                }]
+            }"#,
+        );
+
+        let materials =
+            CharMaterialTextureInfo::from_gltf_mesh(&doc, &Vec::new(), &Vec::new(), 3001, 0, None)
+                .expect("import untextured material");
+
+        let texture = &materials[0].tex_seq[0];
+        assert_eq!(texture._type, TextureType::InvalidMax);
+        assert!(texture.file_name.iter().all(|byte| *byte == 0));
+        assert_eq!(materials[0].material.dif.r, 0.25);
+        assert_eq!(materials[0].material.dif.g, 0.5);
+        assert_eq!(materials[0].material.dif.b, 0.75);
+        assert_eq!(materials[0].material.dif.a, 1.0);
+    }
+
+    #[test]
+    fn textured_gltf_material_reports_missing_decoded_image_data() {
+        let doc = gltf_doc(
+            r#"{
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": 0 }],
+                "bufferViews": [{ "buffer": 0, "byteLength": 0 }],
+                "accessors": [{
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 0,
+                    "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0],
+                    "max": [0.0, 0.0, 0.0]
+                }],
+                "images": [{ "uri": "missing.png" }],
+                "textures": [{ "source": 0 }],
+                "materials": [{
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": { "index": 0 }
+                    }
+                }],
+                "meshes": [{
+                    "primitives": [{
+                        "attributes": { "POSITION": 0 },
+                        "material": 0
+                    }]
+                }]
+            }"#,
+        );
+
+        let error = match CharMaterialTextureInfo::from_gltf_mesh(
+            &doc,
+            &Vec::new(),
+            &Vec::new(),
+            3001,
+            0,
+            None,
+        ) {
+            Ok(_) => panic!("textured material with missing decoded image data should fail"),
+            Err(error) => error.to_string(),
+        };
+
+        assert!(error.contains("decoded image data is missing"));
     }
 }
 
